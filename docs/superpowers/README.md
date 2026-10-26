@@ -2,7 +2,7 @@
 
 ## Start here
 
-**The newest handoff is the only one with current status: [`HANDOFF-2026-10-15.md`](HANDOFF-2026-10-15.md).**
+**The newest handoff is the only one with current status: [`HANDOFF-2026-10-26.md`](HANDOFF-2026-10-26.md).**
 
 Every other handoff has been superseded *for status* and its "current state" block is stale by
 construction. They are kept because each one is still the reference for specific reasoning that was
@@ -28,7 +28,8 @@ Read top-down: newest first.
 
 | File | Still the reference for |
 |---|---|
-| [`HANDOFF-2026-10-15.md`](HANDOFF-2026-10-15.md) | **CURRENT STATUS.** #69 analyst request timeout: **a slow 200 OK is invisible to retries and the breaker**, the 10-12 lost ETF scan measured from the log, and #67 verified over 9 sessions |
+| [`HANDOFF-2026-10-26.md`](HANDOFF-2026-10-26.md) | **CURRENT STATUS.** The #69 watch item resolved (60 s is not too tight, no lost scan since 10-12), **the 10-16/10-19 paid spend traced to Gemini 503 outages rather than timeouts**, and the 10-26 alternating-provider timeout pattern |
+| [`HANDOFF-2026-10-15.md`](HANDOFF-2026-10-15.md) | #69's rationale: **a slow 200 OK is invisible to retries and the breaker**, the 10-12 lost ETF scan measured from the log, and #67 verified over 9 sessions |
 | [`HANDOFF-2026-10-03.md`](HANDOFF-2026-10-03.md) | #68 the task fires Mon–Fri only: **why the Taipei weekday equals the US session weekday**, why holidays stay out of the trigger, and **registering the task XML from a UTF-16 copy** |
 | [`HANDOFF-2026-10-02.md`](HANDOFF-2026-10-02.md) | #67 a scan skipped by an NTP clock step: **a monotonic wait vs a wall-clock misfire check**, why the scan grace is finite (10 min), and the 44 ms latency baseline |
 | [`HANDOFF-2026-10-01.md`](HANDOFF-2026-10-01.md) | The per-scan, per-model breaker built and merged (#66), with **the replay that chose K=3**; the Schwab deadline no longer falls on a fixed weekday |
