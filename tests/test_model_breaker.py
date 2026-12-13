@@ -191,6 +191,16 @@ def test_a_refusal_from_the_last_tier_propagates():
     assert n["primary"] == 1
 
 
+@pytest.mark.parametrize("primary_reply", [
+    {"fail": True}, {"text": "gibberish"}, {"stop_reason": "refusal"}])
+def test_the_second_fallback_is_asked_when_the_first_is_not_configured(primary_reply):
+    n = {}
+    result = _analyse(_client(n, "primary", **primary_reply), None,
+                      _client(n, "paid"), ModelBreaker(3))
+    assert (result["provider_used"], result["model_used"]) == ("deepseek", "paid-model")
+    assert n["paid"] == 1
+
+
 def test_the_fallback_trips_on_its_own_streak():
     """The fallback is asked only when the primary fails, so its streak runs
     across the tickers IT saw -- 09-28's ETF scan: VEA, GLD, XLK."""

@@ -575,60 +575,35 @@ def _run_with_fallbacks(
     without a request and falls through like any other failure; see
     `analyst/model_breaker.py`.
     """
-    model = config.analyst_model or _DEFAULT_MODELS.get(config.analyst_provider, "")
-    fallback_model = config.analyst_fallback_model or _DEFAULT_MODELS.get(config.analyst_fallback_provider, "")
-    fallback2_model = config.analyst_fallback2_model or _DEFAULT_MODELS.get(config.analyst_fallback2_provider, "")
     suffix = f" {log_context}" if log_context else ""
+    # Either fallback may be the one left unconfigured; an empty slot is skipped,
+    # never treated as the end of the chain.
+    tiers = [
+        (label, tier_client, provider, model or _DEFAULT_MODELS.get(provider, ""))
+        for label, tier_client, provider, model in (
+            ("Primary", client, config.analyst_provider, config.analyst_model),
+            ("Fallback", fallback_client, config.analyst_fallback_provider,
+             config.analyst_fallback_model),
+            ("Second fallback", fallback2_client, config.analyst_fallback2_provider,
+             config.analyst_fallback2_model),
+        )
+        if tier_client is not None
+    ]
 
-    # --- Primary provider ---
-    try:
-        text = _ask(breaker, client, model, prompt, on_attempt,
-                    config.analyst_provider)
-        result = parse_claude_response(text)
-        return _attribute(result, config.analyst_provider, model, prompt, text)
-    except ValueError as exc:
-        if fallback_client is None:
-            raise
-        logger.warning(
-            "Primary parse error for %s%s (%s), trying fallback provider '%s'",
-            ticker, suffix, exc, config.analyst_fallback_provider,
-        )
-    except Exception as exc:
-        if fallback_client is None:
-            raise
-        logger.warning(
-            "Primary analyst failed for %s%s (%s), using fallback provider '%s'",
-            ticker, suffix, exc, config.analyst_fallback_provider,
-        )
-
-    # --- First fallback provider ---
-    try:
-        text = _ask(breaker, fallback_client, fallback_model, prompt,
-                    on_attempt, config.analyst_fallback_provider)
-        result = parse_claude_response(text)
-        return _attribute(result, config.analyst_fallback_provider,
-                          fallback_model, prompt, text)
-    except ValueError as exc:
-        if fallback2_client is None:
-            raise
-        logger.warning(
-            "Fallback parse error for %s%s (%s), trying second fallback provider '%s'",
-            ticker, suffix, exc, config.analyst_fallback2_provider,
-        )
-    except Exception as exc:
-        if fallback2_client is None:
-            raise
-        logger.warning(
-            "Fallback analyst failed for %s%s (%s), using second fallback provider '%s'",
-            ticker, suffix, exc, config.analyst_fallback2_provider,
-        )
-
-    # --- Second fallback provider (failure propagates from here) ---
-    text = _ask(breaker, fallback2_client, fallback2_model, prompt,
-                on_attempt, config.analyst_fallback2_provider)
-    result = parse_claude_response(text)
-    return _attribute(result, config.analyst_fallback2_provider,
-                      fallback2_model, prompt, text)
+    for i, (label, tier_client, provider, model) in enumerate(tiers):
+        try:
+            text = _ask(breaker, tier_client, model, prompt, on_attempt, provider)
+            result = parse_claude_response(text)
+            return _attribute(result, provider, model, prompt, text)
+        except Exception as exc:
+            if i == len(tiers) - 1:
+                raise
+            logger.warning(
+                "%s %s for %s%s (%s), trying fallback provider '%s'",
+                label, "parse error" if isinstance(exc, ValueError) else "analyst failed",
+                ticker, suffix, exc, tiers[i + 1][2],
+            )
+    raise RuntimeError("no analyst client is configured")
 
 
 def analyze_ticker(
