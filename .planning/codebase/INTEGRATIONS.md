@@ -15,7 +15,7 @@
 - Anthropic Claude API - Generates BUY/HOLD/SKIP signals with reasoning for each ticker
   - SDK/Client: `anthropic` 0.40.0
   - Auth: API key via `ANTHROPIC_API_KEY` env var
-  - Model: `claude-opus-4-6`
+  - Model: `claude-opus-5-5`
   - Max tokens per call: `256`
   - Used in: `analyst/claude_analyst.py` — `analyze_ticker()` calls `client.messages.create()`
   - Called once per ticker that passes the fundamental filter during a scan

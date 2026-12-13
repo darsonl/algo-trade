@@ -34,6 +34,14 @@ def _parse_retry_delay(exc) -> float | None:
         return None
 
 
+class UnusableReply(ValueError):
+    """Claude answered, but not with a complete text reply.
+
+    A ValueError so `_run_with_fallbacks` treats it like a parse error: the
+    model is available, and the next tier is asked.
+    """
+
+
 def _should_retry(exc) -> bool:
     """Return False when daily quota is exhausted or retryDelay > 60s — don't retry.
 
@@ -44,6 +52,8 @@ def _should_retry(exc) -> bool:
     """
     if isinstance(exc, (openai.APITimeoutError, anthropic.APITimeoutError)):
         return False
+    if isinstance(exc, UnusableReply):
+        return False  # the same request would be cut or declined again
     if exc and hasattr(exc, "response"):
         try:
             data = exc.response.json()
@@ -94,6 +104,13 @@ _retry = retry(
 # isolates the effect -- showed 23/20 RPD and 7/5 RPM against 7 counted.
 _SDK_MAX_RETRIES = 0
 
+# claude-opus-5-5 always thinks, and thinking counts toward max_tokens even
+# though its text is not returned: the 256 the other providers get would be
+# spent before the answer. A backstop, not a target -- the reply is ~100 tokens.
+# Effort is left unset (the model's default is medium) because ANALYST_MODEL may
+# name an older Claude model that rejects the field.
+_CLAUDE_MAX_TOKENS = 16000
+
 _VALID_SIGNALS = {"BUY", "HOLD", "SKIP", "SELL"}
 _VALID_CONFIDENCE = {"high", "medium", "low"}
 
@@ -104,7 +121,7 @@ _OPENAI_BASE_URLS: dict[str, str] = {
 }
 
 _DEFAULT_MODELS: dict[str, str] = {
-    "claude": "claude-opus-4-8",
+    "claude": "claude-opus-5-5",
     "openai": "gpt-4o-mini",
     # gemini-3.1-flash-lite: 15 RPM / 500 RPD on the free tier, against 5 RPM /
     # 20 RPD for EVERY gemini-*-flash (AI Studio dashboard, 2026-08-21). It is
@@ -394,10 +411,17 @@ def _call_api(client, model: str, prompt: str, on_attempt=None, provider: str = 
     if hasattr(client, "messages"):
         response = client.messages.create(
             model=model,
-            max_tokens=256,
+            max_tokens=_CLAUDE_MAX_TOKENS,
             messages=[{"role": "user", "content": prompt}],
         )
-        return response.content[0].text
+        _log_claude_usage(model, response)
+        # By type, not position: content is empty on a refusal, and starts with
+        # a thinking block on any model that thinks by default.
+        text = "".join(b.text for b in response.content if b.type == "text")
+        if response.stop_reason in ("max_tokens", "refusal") or not text.strip():
+            raise UnusableReply(
+                f"no complete reply (stop_reason={response.stop_reason})")
+        return text
     response = client.chat.completions.create(
         model=model,
         max_tokens=256,
@@ -405,6 +429,18 @@ def _call_api(client, model: str, prompt: str, on_attempt=None, provider: str = 
         **openai_request_extras(client),
     )
     return response.choices[0].message.content
+
+
+def _log_claude_usage(model: str, response) -> None:
+    """One line per Claude request, by billing class, plus how it ended."""
+    usage = response.usage
+    logger.info(
+        "Claude usage model=%s input=%s cache_write=%s cache_read=%s output=%s stop=%s",
+        model, usage.input_tokens,
+        getattr(usage, "cache_creation_input_tokens", None) or 0,
+        getattr(usage, "cache_read_input_tokens", None) or 0,
+        usage.output_tokens, response.stop_reason,
+    )
 
 
 def openai_request_extras(client) -> dict:
@@ -463,6 +499,11 @@ def _ask(breaker, client, model: str, prompt: str, on_attempt, provider: str) ->
     try:
         text = _call_api(client, model, prompt,
                          on_attempt=on_attempt, provider=provider)
+    except UnusableReply:
+        # The model answered, so it is available -- same rule as a parse error.
+        if breaker is not None:
+            breaker.record_success(provider, model)
+        raise
     except Exception:
         if breaker is not None:
             breaker.record_failure(provider, model)

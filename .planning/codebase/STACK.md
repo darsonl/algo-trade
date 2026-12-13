@@ -41,7 +41,7 @@
 ## Key Dependencies
 
 **Critical:**
-- `anthropic` 0.40.0 - Anthropic Python SDK; calls `claude-opus-4-6` model via `client.messages.create()`
+- `anthropic` 0.40.0 - Anthropic Python SDK; calls `claude-opus-5-5` model via `client.messages.create()`
   - Used in `analyst/claude_analyst.py`
 - `schwab-py` 1.4.0 - Official Schwab brokerage API client; handles OAuth2 flow and order placement
   - Used in `schwab_client/auth.py`, `schwab_client/orders.py`

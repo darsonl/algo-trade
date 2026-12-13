@@ -98,7 +98,7 @@ def _client(counter, name, fail=False, text=GOOD):
         if fail:
             raise RuntimeError("503 UNAVAILABLE: high demand")
         response = MagicMock()
-        response.content = [MagicMock(text=text)]
+        response.content = [MagicMock(type="text", text=text)]
         return response
 
     client.messages.create.side_effect = create

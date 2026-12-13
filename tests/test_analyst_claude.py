@@ -1124,7 +1124,11 @@ class _StubAnthropicClient:
 
     def _create(self, **kwargs):
         self.captured = kwargs
-        return SimpleNamespace(content=[SimpleNamespace(text=self._text)])
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=self._text)],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=400, output_tokens=90),
+        )
 
 
 def test_call_api_openai_branch_extracts_message_content():
@@ -1179,9 +1183,43 @@ def test_call_api_anthropic_branch_extracts_content_text():
     returns content[0].text (the anthropic response shape)."""
     client = _StubAnthropicClient("SIGNAL: HOLD\nREASONING: stubbed anthropic path.")
 
-    out = _call_api(client, "claude-opus-4-8", "the prompt")
+    out = _call_api(client, "claude-opus-5-5", "the prompt")
 
     assert out == "SIGNAL: HOLD\nREASONING: stubbed anthropic path."
-    assert client.captured["model"] == "claude-opus-4-8"
-    assert client.captured["max_tokens"] == 256
+    assert client.captured["model"] == "claude-opus-5-5"
+    # Room for always-on thinking, and no field this model rejects with a 400.
+    assert client.captured["max_tokens"] == 16000
+    assert not {"thinking", "temperature", "top_p", "top_k"} & set(client.captured)
     assert client.captured["messages"] == [{"role": "user", "content": "the prompt"}]
+
+
+@pytest.mark.parametrize("stop_reason, content", [
+    ("max_tokens", [SimpleNamespace(type="text", text="SIGNAL: BUY\nREASONING: Cut off mid")]),
+    ("refusal", []),
+    ("end_turn", []),
+])
+def test_call_api_rejects_an_incomplete_claude_reply_without_retrying(stop_reason, content):
+    """A cut reply still parses (SIGNAL and REASONING are both present), so
+    without this check half a rationale is posted as a whole one."""
+    calls = []
+
+    def create(**_kwargs):
+        calls.append(1)
+        return SimpleNamespace(
+            content=content, stop_reason=stop_reason,
+            usage=SimpleNamespace(input_tokens=400, output_tokens=256))
+
+    client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    with pytest.raises(ValueError, match=stop_reason):
+        _call_api(client, "claude-opus-5-5", "the prompt")
+    assert len(calls) == 1
+
+
+def test_call_api_skips_a_leading_thinking_block():
+    response = SimpleNamespace(
+        content=[SimpleNamespace(type="thinking", thinking=""),
+                 SimpleNamespace(type="text", text="SIGNAL: HOLD\nREASONING: ok.")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=400, output_tokens=90))
+    client = SimpleNamespace(messages=SimpleNamespace(create=lambda **_kw: response))
+    assert _call_api(client, "claude-opus-5-5", "p") == "SIGNAL: HOLD\nREASONING: ok."

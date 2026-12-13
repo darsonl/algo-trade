@@ -18,7 +18,8 @@ def _make_config(delay=0.0, model="test-model", provider="claude"):
 def _make_anthropic_client(response_text: str) -> MagicMock:
     """Return a MagicMock mimicking the Anthropic client (.messages.create path)."""
     client = MagicMock()
-    client.messages.create.return_value.content = [MagicMock(text=response_text)]
+    client.messages.create.return_value.content = [
+        MagicMock(type="text", text=response_text)]
     return client
 
 
