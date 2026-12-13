@@ -16,7 +16,7 @@
   - SDK/Client: `anthropic` 0.40.0
   - Auth: API key via `ANTHROPIC_API_KEY` env var
   - Model: `claude-opus-5-5`
-  - Max tokens per call: `256`
+  - Max tokens per call: `16000` for Claude (thinking counts toward it), `256` for other providers
   - Used in: `analyst/claude_analyst.py` — `analyze_ticker()` calls `client.messages.create()`
   - Called once per ticker that passes the fundamental filter during a scan
 

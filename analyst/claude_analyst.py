@@ -416,9 +416,11 @@ def _call_api(client, model: str, prompt: str, on_attempt=None, provider: str = 
         )
         _log_claude_usage(model, response)
         # By type, not position: content is empty on a refusal, and starts with
-        # a thinking block on any model that thinks by default.
+        # a thinking block on any model that thinks by default. `end_turn` is the
+        # only complete ending here (no tools, no stop sequences), so this is an
+        # allowlist: a stop reason added later is refused, not posted.
         text = "".join(b.text for b in response.content if b.type == "text")
-        if response.stop_reason in ("max_tokens", "refusal") or not text.strip():
+        if response.stop_reason != "end_turn" or not text.strip():
             raise UnusableReply(
                 f"no complete reply (stop_reason={response.stop_reason})")
         return text
@@ -432,15 +434,22 @@ def _call_api(client, model: str, prompt: str, on_attempt=None, provider: str = 
 
 
 def _log_claude_usage(model: str, response) -> None:
-    """One line per Claude request, by billing class, plus how it ended."""
-    usage = response.usage
-    logger.info(
-        "Claude usage model=%s input=%s cache_write=%s cache_read=%s output=%s stop=%s",
-        model, usage.input_tokens,
-        getattr(usage, "cache_creation_input_tokens", None) or 0,
-        getattr(usage, "cache_read_input_tokens", None) or 0,
-        usage.output_tokens, response.stop_reason,
-    )
+    """One line per Claude request, by billing class, plus how it ended.
+
+    Never raises: it runs inside the retried body, after the reply is paid for,
+    so an exception here would buy the same reply again.
+    """
+    try:
+        usage = response.usage
+        logger.info(
+            "Claude usage model=%s input=%s cache_write=%s cache_read=%s output=%s stop=%s",
+            model, usage.input_tokens,
+            getattr(usage, "cache_creation_input_tokens", None) or 0,
+            getattr(usage, "cache_read_input_tokens", None) or 0,
+            usage.output_tokens, response.stop_reason,
+        )
+    except Exception as exc:
+        logger.warning("Could not log Claude usage for '%s': %s", model, exc)
 
 
 def openai_request_extras(client) -> dict:
@@ -557,11 +566,9 @@ def _run_with_fallbacks(
     `log_context` is an optional phrase (e.g. "ETF analysis", "sell analysis")
     inserted into the warning logs to distinguish the call site.
 
-    `on_attempt(provider, model)` is invoked before EACH provider attempt so quota
-    tracking counts calls that reach the provider and then fail — those burn
-    quota just like successes did. (Tenacity retries inside _call_api still
-    count as one attempt; close enough, and _should_retry already stops
-    retrying once a daily quota is exhausted.)
+    `on_attempt(provider, model)` is invoked before EACH request, tenacity's
+    retries included, so quota tracking matches what the provider meters. Failed
+    requests burn quota just like successes. See `_call_api`.
 
     `breaker` is the scan's `ModelBreaker` (None = every tier always asked). A
     tier whose model has failed K tickers in a row raises `ModelSkipped`

@@ -22,7 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from analyst import claude_analyst
-from analyst.claude_analyst import analyze_ticker
+from analyst.claude_analyst import UnusableReply, analyze_ticker
 from analyst.model_breaker import ModelBreaker, ModelSkipped
 from config import Config
 
@@ -89,7 +89,7 @@ def _config():
     return c
 
 
-def _client(counter, name, fail=False, text=GOOD):
+def _client(counter, name, fail=False, text=GOOD, stop_reason="end_turn"):
     """Anthropic-shaped fake: counts every request that reaches it."""
     client = MagicMock()
 
@@ -99,6 +99,7 @@ def _client(counter, name, fail=False, text=GOOD):
             raise RuntimeError("503 UNAVAILABLE: high demand")
         response = MagicMock()
         response.content = [MagicMock(type="text", text=text)]
+        response.stop_reason = stop_reason
         return response
 
     client.messages.create.side_effect = create
@@ -162,6 +163,32 @@ def test_a_parse_error_does_not_count_toward_the_breaker():
         _analyse(primary, fallback, None, breaker)
     assert n["primary"] == 4
     assert not breaker.is_open("gemini", "primary-model")
+
+
+def test_a_refusal_clears_the_streak_and_falls_through():
+    """A model that declines has ANSWERED: one request, one count, the streak
+    before it is over, and the next tier is asked."""
+    n = {}
+    breaker = ModelBreaker(2)
+    breaker.record_failure("gemini", "primary-model")
+    primary = _client(n, "primary", stop_reason="refusal")  # the text still parses
+    fallback = _client(n, "fallback")
+    attempts = []
+
+    result = _analyse(primary, fallback, None, breaker,
+                      on_attempt=lambda p, m: attempts.append(m))
+    assert result["model_used"] == "fallback-model"
+    assert attempts == ["primary-model", "fallback-model"]
+
+    breaker.record_failure("gemini", "primary-model")
+    assert not breaker.is_open("gemini", "primary-model"), "the refusal must reset the streak"
+
+
+def test_a_refusal_from_the_last_tier_propagates():
+    n = {}
+    with pytest.raises(UnusableReply, match="refusal"):
+        _analyse(_client(n, "primary", stop_reason="refusal"), None, None, ModelBreaker(1))
+    assert n["primary"] == 1
 
 
 def test_the_fallback_trips_on_its_own_streak():

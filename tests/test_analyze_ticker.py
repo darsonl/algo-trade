@@ -20,6 +20,7 @@ def _make_anthropic_client(response_text: str) -> MagicMock:
     client = MagicMock()
     client.messages.create.return_value.content = [
         MagicMock(type="text", text=response_text)]
+    client.messages.create.return_value.stop_reason = "end_turn"
     return client
 
 
