@@ -201,6 +201,18 @@ def test_the_second_fallback_is_asked_when_the_first_is_not_configured(primary_r
     assert n["paid"] == 1
 
 
+def test_the_last_tiers_own_error_is_the_one_that_propagates():
+    """Three tiers, three different failures: the caller must see the last one,
+    not an earlier tier's outage, as the cause."""
+    n = {}
+    with pytest.raises(ValueError, match="missing SIGNAL") as caught:
+        _analyse(_client(n, "primary", fail=True),
+                 _client(n, "fallback", stop_reason="refusal"),
+                 _client(n, "paid", text="gibberish"), ModelBreaker(3))
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    assert n == {"primary": 3, "fallback": 1, "paid": 1}
+
+
 def test_the_fallback_trips_on_its_own_streak():
     """The fallback is asked only when the primary fails, so its streak runs
     across the tickers IT saw -- 09-28's ETF scan: VEA, GLD, XLK."""

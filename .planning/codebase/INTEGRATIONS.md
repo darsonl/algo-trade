@@ -18,7 +18,7 @@
   - Model: `claude-opus-5-5`
   - Max tokens per call: `16000` for Claude (thinking counts toward it), `256` for other providers
   - Used in: `analyst/claude_analyst.py` — `analyze_ticker()` calls `client.messages.create()`
-  - Called once per ticker that passes the fundamental filter during a scan
+  - One analysis per ticker that passes the fundamental filter during a scan (none on a cache hit); each tier asked may send up to 3 requests
 
 **Chat / Human Approval:**
 - Discord API - Delivers trade recommendations as embeds with Approve/Reject buttons; receives human approval before order placement

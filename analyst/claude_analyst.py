@@ -415,7 +415,7 @@ def _call_api(client, model: str, prompt: str, on_attempt=None, provider: str = 
             messages=[{"role": "user", "content": prompt}],
         )
         _log_claude_usage(model, response)
-        # By type, not position: content is empty on a refusal, and starts with
+        # By type, not position: content can be empty on a refusal, and starts with
         # a thinking block on any model that thinks by default. `end_turn` is the
         # only complete ending here (no tools, no stop sequences), so this is an
         # allowlist: a stop reason added later is refused, not posted.
@@ -624,7 +624,7 @@ def analyze_ticker(
     Call the configured analyst provider to get a BUY/HOLD/SKIP signal.
     Returns {"signal": str, "reasoning": str, "provider_used": str}.
     Falls back through fallback_client → fallback2_client on either API errors or parse errors.
-    on_attempt(provider) is called before each provider attempt (quota tracking).
+    on_attempt(provider, model) is called before each request, retries included (quota tracking).
     """
     if client is None:
         client = create_analyst_client(config)
@@ -659,7 +659,7 @@ def analyze_etf_ticker(
     """Call the analyst for an ETF BUY/HOLD/SKIP signal (per D-01, D-03).
     Returns {"signal": str, "reasoning": str, "provider_used": str}.
     Falls back through fallback_client → fallback2_client on either API errors or parse errors.
-    on_attempt(provider) is called before each provider attempt (quota tracking).
+    on_attempt(provider, model) is called before each request, retries included (quota tracking).
     """
     if client is None:
         client = create_analyst_client(config)
@@ -778,7 +778,7 @@ def analyze_sell_ticker(
     Reuses the same _call_api + fallback pipeline as analyze_ticker (per D-03).
     Falls back through fallback_client → fallback2_client on either API errors or parse errors.
     Returns {"signal": str, "reasoning": str, "provider_used": str}.
-    on_attempt(provider) is called before each provider attempt (quota tracking).
+    on_attempt(provider, model) is called before each request, retries included (quota tracking).
     """
     if client is None:
         client = create_analyst_client(config)
