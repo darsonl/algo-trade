@@ -104,12 +104,12 @@ def test_every_counted_attempt_names_the_model_that_served_it():
     with patch.object(claude_analyst._call_api.retry, "sleep"):
         with pytest.raises(RuntimeError):
             analyze_ticker(
-                "AAPL", {}, [], _make_config(model="claude-opus-4-8"),
+                "AAPL", {}, [], _make_config(model="claude-opus-5-5"),
                 client=client,
                 on_attempt=lambda provider, model: attempts.append((provider, model)),
             )
 
-    assert attempts == [("claude", "claude-opus-4-8")] * 3
+    assert attempts == [("claude", "claude-opus-5-5")] * 3
 
 
 # --- the SDK's own retry layer ---------------------------------------------

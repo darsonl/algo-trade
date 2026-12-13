@@ -1,8 +1,11 @@
+import anthropic
+import httpx
 import pytest
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 from analyst.claude_analyst import build_prompt, parse_claude_response, build_etf_prompt, analyze_etf_ticker, analyze_ticker, analyze_sell_ticker
-from analyst.claude_analyst import _parse_retry_delay, _should_retry, _call_api
+from analyst.claude_analyst import (
+    UnusableReply, _call_api, _parse_retry_delay, _should_retry)
 
 
 # --- build_prompt ---
@@ -1116,7 +1119,7 @@ class _StubOpenAIClient:
 
 
 class _StubAnthropicClient:
-    """anthropic-shaped client: .messages.create(**kw) → content[0].text."""
+    """anthropic-shaped client: .messages.create(**kw) → text content blocks."""
     def __init__(self, text: str):
         self._text = text
         self.captured: dict = {}
@@ -1124,7 +1127,11 @@ class _StubAnthropicClient:
 
     def _create(self, **kwargs):
         self.captured = kwargs
-        return SimpleNamespace(content=[SimpleNamespace(text=self._text)])
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=self._text)],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=400, output_tokens=90),
+        )
 
 
 def test_call_api_openai_branch_extracts_message_content():
@@ -1176,12 +1183,74 @@ def test_call_api_sends_no_thinking_switch_elsewhere(base_url):
 
 def test_call_api_anthropic_branch_extracts_content_text():
     """_call_api routes a client exposing .messages through messages.create and
-    returns content[0].text (the anthropic response shape)."""
+    returns the text of its text blocks (the anthropic response shape)."""
     client = _StubAnthropicClient("SIGNAL: HOLD\nREASONING: stubbed anthropic path.")
 
-    out = _call_api(client, "claude-opus-4-8", "the prompt")
+    out = _call_api(client, "claude-opus-5-5", "the prompt")
 
     assert out == "SIGNAL: HOLD\nREASONING: stubbed anthropic path."
-    assert client.captured["model"] == "claude-opus-4-8"
-    assert client.captured["max_tokens"] == 256
+    assert client.captured["model"] == "claude-opus-5-5"
+    # Room for always-on thinking, and no field this model rejects with a 400.
+    assert client.captured["max_tokens"] == 16000
+    assert not {"thinking", "temperature", "top_p", "top_k"} & set(client.captured)
     assert client.captured["messages"] == [{"role": "user", "content": "the prompt"}]
+
+
+def _sdk_client(sent: list, **overrides):
+    """The real pinned anthropic SDK over a canned HTTP body: only the network is
+    fake, so the body is parsed by the code production uses."""
+    body = {
+        "id": "msg_1", "type": "message", "role": "assistant",
+        "model": "claude-opus-5-5", "stop_reason": "end_turn", "stop_sequence": None,
+        "content": [{"type": "thinking", "thinking": "", "signature": "sig"},
+                    {"type": "text", "text": "SIGNAL: BUY\nREASONING: Fine."}],
+        "usage": {"input_tokens": 400, "output_tokens": 90},
+        **overrides,
+    }
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(200, json=body)
+
+    return anthropic.Anthropic(
+        api_key="k", max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+@pytest.mark.parametrize("stop_reason", [
+    "max_tokens", "refusal", "model_context_window_exceeded", "added_next_year"])
+def test_call_api_rejects_a_parseable_reply_that_did_not_finish(stop_reason):
+    """The text parses (SIGNAL and REASONING are both there), so only the stop
+    reason says half a rationale is not a whole one. Asking again is useless."""
+    sent = []
+    client = _sdk_client(sent, stop_reason=stop_reason)
+    with pytest.raises(UnusableReply, match=stop_reason):
+        _call_api(client, "claude-opus-5-5", "the prompt")
+    assert len(sent) == 1
+
+
+def test_call_api_rejects_a_finished_reply_with_no_text():
+    sent = []
+    client = _sdk_client(sent, content=[{"type": "thinking", "thinking": "", "signature": "s"}])
+    with pytest.raises(UnusableReply):
+        _call_api(client, "claude-opus-5-5", "the prompt")
+    assert len(sent) == 1
+
+
+def test_call_api_skips_a_leading_thinking_block():
+    assert _call_api(_sdk_client([]), "claude-opus-5-5", "p") == "SIGNAL: BUY\nREASONING: Fine."
+
+
+def test_a_reply_without_usage_is_returned_after_one_request():
+    """Usage logging sits inside the retried body: if it raised, a good reply
+    would be bought three times and then counted as an outage."""
+    sent = []
+    out = _call_api(_sdk_client(sent, usage=None), "claude-opus-5-5", "p")
+    assert out == "SIGNAL: BUY\nREASONING: Fine."
+    assert len(sent) == 1
+
+
+def test_claude_usage_is_logged_with_its_stop_reason(caplog):
+    with caplog.at_level("INFO", logger="analyst.claude_analyst"):
+        _call_api(_sdk_client([]), "claude-opus-5-5", "p")
+    assert "input=400 cache_write=0 cache_read=0 output=90 stop=end_turn" in caplog.text

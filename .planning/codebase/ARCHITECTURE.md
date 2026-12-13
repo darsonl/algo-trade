@@ -75,7 +75,7 @@
    b. `fetch_fundamental_info(ticker)` → yfinance `.info` dict
    c. `passes_fundamental_filter(info, config)` — checks P/E ≤ `max_pe_ratio`, yield ≥ `min_dividend_yield`, earnings growth ≥ `min_earnings_growth`; skips ticker if any fail
    d. `fetch_news_headlines(ticker)` — up to 5 headlines from yfinance `.news`
-   e. `analyze_ticker(ticker, info, headlines, config)` — builds structured prompt, calls `claude-opus-4-6`, parses `SIGNAL: BUY|HOLD|SKIP` + `REASONING:` response
+   e. `analyze_ticker(ticker, info, headlines, config)` — builds structured prompt, calls `claude-opus-5-5`, parses `SIGNAL: BUY|HOLD|SKIP` + `REASONING:` response
    f. `fetch_technical_data(ticker)` — 3-month OHLCV history; computes RSI (Wilder's, 14-period), MA50, last volume, 20-day avg volume; returns `None` values if < 51 bars
    g. `should_recommend(signal, tech_data, config)` — returns `True` only if `signal == "BUY"` AND all technical checks pass
    h. `create_recommendation(...)` — writes row to `recommendations` table with `status='pending'`
