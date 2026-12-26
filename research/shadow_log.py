@@ -35,7 +35,7 @@ OUTCOMES = (
     "rejected_fundamental",
     "skipped_quota_exhausted",
     "rejected_signal",      # analyst returned HOLD or SKIP
-    "rejected_technical",   # analyst said BUY; the technical filter refused
+    "rejected_technical",   # the technical filter refused (with the veto on: a BUY it refused)
     "recommended",
     "error",
 )
@@ -68,6 +68,7 @@ class ShadowObservation:
     reference_price_source: str | None = None
     gate_config_json: str | None = None
     technical_verdict: str | None = None
+    analyst_prompt: str | None = None
 
 
 def _dumps(payload) -> str | None:
@@ -153,7 +154,7 @@ def build_observation(
         analyst_confidence=analysis.get("confidence"),
         analyst_prompt_sha256=analysis.get("prompt_sha256"),
         analyst_raw_response=analysis.get("raw_response"),
-        cache_hit=1 if cache_hit else 0,
+        cache_hit=1 if cache_hit or analysis.get("cache_hit") else 0,
         recommendation_id=recommendation_id,
         reference_price=reference_price,
         reference_price_source=reference_price_source,
@@ -161,6 +162,7 @@ def build_observation(
         technical_verdict=(None if technical_verdict is None
                            else "passed" if technical_verdict.passed
                            else technical_verdict.failed_on),
+        analyst_prompt=analysis.get("prompt"),
     )
 
 

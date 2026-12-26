@@ -19,16 +19,30 @@ def build_recommendation_embed(
     earnings_date: str | None = None,   # NEW — Phase 16 SIG-05
     scan_time: str | None = None,       # NEW — Phase 17 RISK-04
     peg_ratio: float | None = None,
+    analyst_verdict: str | None = None,
 ) -> discord.Embed:
-    """Build a Discord embed for a BUY/HOLD/SKIP recommendation with price and fundamental fields."""
+    """Build a Discord embed for a BUY/HOLD/SKIP recommendation with price and fundamental fields.
+
+    `analyst_verdict` is the analyst's own BUY/HOLD/SKIP ("none" if it could not
+    answer). A stock is posted whatever it says, so a verdict that is not BUY
+    changes the colour and is spelled out: the reasoning below the title is then
+    an argument AGAINST the post.
+    """
     if signal not in _SIGNAL_COLORS:
         raise ValueError(f"Invalid signal '{signal}': must be BUY, HOLD, or SKIP")
 
     embed = discord.Embed(
         title=f"{ticker} — {signal}",
         description=reasoning,
-        color=_SIGNAL_COLORS[signal],
+        color=_SIGNAL_COLORS.get(analyst_verdict or signal, discord.Color.light_grey()),
     )
+    if analyst_verdict is not None:
+        embed.add_field(
+            name="Analyst",
+            value={"BUY": "BUY", "none": "No verdict"}.get(
+                analyst_verdict, f"⚠️ {analyst_verdict} (does not agree)"),
+            inline=True,
+        )
     price_value = f"${price:.2f}"
     if scan_time is not None:
         price_value += f"\nas of {scan_time}"

@@ -164,6 +164,7 @@ def _create_shadow_tables(conn) -> None:
                reference_price_source TEXT,
                gate_config_json      TEXT,
                technical_verdict     TEXT,
+               analyst_prompt        TEXT,
                human_action          TEXT,
                human_action_at       TEXT
            )"""
@@ -196,6 +197,16 @@ def _create_shadow_tables(conn) -> None:
     try:
         conn.execute(
             "ALTER TABLE shadow_observations ADD COLUMN technical_verdict TEXT"
+        )
+    except sqlite3.OperationalError:
+        pass  # Column already exists
+    # The prompt itself. Its hash says WHICH prompt ran but cannot recreate it,
+    # and one input (the EPS trend) is stored nowhere else. NULL on older rows
+    # and on cache hits; `research/analyst_rule.py` reads the first non-NULL
+    # stock row as the start of its sample.
+    try:
+        conn.execute(
+            "ALTER TABLE shadow_observations ADD COLUMN analyst_prompt TEXT"
         )
     except sqlite3.OperationalError:
         pass  # Column already exists

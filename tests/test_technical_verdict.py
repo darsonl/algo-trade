@@ -166,6 +166,7 @@ async def test_an_analyst_hold_on_a_technically_clean_stock_records_passed(tmp_p
     """The row the whole column exists for: a stock a no-analyst pipeline WOULD
     have posted, and only the analyst stopped."""
     cfg = _config(tmp_path)
+    cfg.analyst_stock_veto = True
     await _run(_patches(analysis=_analysis("HOLD")), cfg)
     row = _row(cfg)
     assert row["outcome"] == "rejected_signal"
@@ -176,6 +177,7 @@ async def test_an_analyst_hold_on_a_technically_clean_stock_records_passed(tmp_p
 @pytest.mark.asyncio
 async def test_an_analyst_hold_on_a_hot_stock_records_the_criterion(tmp_path):
     cfg = _config(tmp_path)
+    cfg.analyst_stock_veto = True
     await _run(_patches(analysis=_analysis("HOLD"), tech=_HOT_TECH), cfg)
     row = _row(cfg)
     assert row["outcome"] == "rejected_signal"
@@ -206,6 +208,7 @@ async def test_a_quota_exhausted_candidate_carries_technicals_too(tmp_path):
     only analysed rows carried a verdict, WHETHER a row has one would correlate
     with how it exited -- the selection effect the screen-price rule removed."""
     cfg = _config(tmp_path)
+    cfg.analyst_stock_veto = True
     await _run(_patches(analysis=None, tech=_HOT_TECH), cfg)
     row = _row(cfg)
     assert row["outcome"] == "skipped_quota_exhausted"
