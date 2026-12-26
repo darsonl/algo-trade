@@ -2,7 +2,7 @@
 
 ## Start here
 
-**The newest handoff is the only one with current status: [`HANDOFF-2026-12-13.md`](HANDOFF-2026-12-13.md).**
+**The newest handoff is the only one with current status: [`HANDOFF-2026-12-26.md`](HANDOFF-2026-12-26.md).**
 
 Every other handoff has been superseded *for status* and its "current state" block is stale by
 construction. They are kept because each one is still the reference for specific reasoning that was
@@ -28,7 +28,8 @@ Read top-down: newest first.
 
 | File | Still the reference for |
 |---|---|
-| [`HANDOFF-2026-12-13.md`](HANDOFF-2026-12-13.md) | **CURRENT STATUS.** #70 the Claude route on `claude-opus-5-5` and the fallback chain as a loop: **why a cut-off reply parsed as complete**, why `stop_reason` is an allowlist; **the two held prompt fixes, with their patches** (backwards P/E label, days to earnings) |
+| [`HANDOFF-2026-12-26.md`](HANDOFF-2026-12-26.md) | **CURRENT STATUS.** #71 the analyst loses its veto over stocks: what is easy to forget about that result, **what must not change during the 16-week sample**, the Codex findings left alone, and the ideas from the TradingAgents comparison |
+| [`HANDOFF-2026-12-13.md`](HANDOFF-2026-12-13.md) | #70 the Claude route on `claude-opus-5-5` and the fallback chain as a loop: **why a cut-off reply parsed as complete**, why `stop_reason` is an allowlist; **the two prompt fixes, with their patches** (live since #71; backwards P/E label, days to earnings) |
 | [`HANDOFF-2026-10-26.md`](HANDOFF-2026-10-26.md) | The #69 watch item resolved (60 s is not too tight, no lost scan since 10-12), **the 10-16/10-19 paid spend traced to Gemini 503 outages rather than timeouts**, and the 10-26 alternating-provider timeout pattern |
 | [`HANDOFF-2026-10-15.md`](HANDOFF-2026-10-15.md) | #69's rationale: **a slow 200 OK is invisible to retries and the breaker**, the 10-12 lost ETF scan measured from the log, and #67 verified over 9 sessions |
 | [`HANDOFF-2026-10-03.md`](HANDOFF-2026-10-03.md) | #68 the task fires Mon–Fri only: **why the Taipei weekday equals the US session weekday**, why holidays stay out of the trigger, and **registering the task XML from a UTF-16 copy** |
@@ -86,7 +87,7 @@ rather than re-derived from the source.
 |---|---|
 | `specs/` | Accepted designs, one per subsystem — the *intended* behaviour at the time it was agreed. Written before implementation, not updated after |
 | `plans/` | Task-by-task implementation plans derived from the specs. A plan being written is **not** a plan being executed — `2026-08-14-screener-determinism.md` Task 2 sat unexecuted for a month while the bug it described shipped |
-| `reviews/` | Prompts used to drive external review rounds |
+| `reviews/` | Prompts used to drive external review rounds, and results scored against a preregistration |
 | `codex_recommendations.md` | The Codex review backlog these rounds worked through |
 
 ## Adding a handoff
