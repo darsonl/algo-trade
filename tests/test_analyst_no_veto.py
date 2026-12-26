@@ -32,7 +32,7 @@ def _config(tmp_path, veto=False):
     return c
 
 
-async def _scan(cfg, analyze, tech=CLEAN, info=None):
+async def _scan(cfg, analyze, tech=CLEAN, info=None, news=None):
     """One stock through the real loop and database; `analyze` replaces the model."""
     bot = MagicMock()
     bot.send_ops_alert = AsyncMock()
@@ -48,7 +48,7 @@ async def _scan(cfg, analyze, tech=CLEAN, info=None):
          patch.object(main, "fetch_fundamental_info",
                       return_value=info or {"trailingPE": 20.0, "forwardPE": 15.0, "currentPrice": 110.0}), \
          patch.object(main, "evaluate_fundamentals", return_value=Verdict(True, None, {})), \
-         patch.object(main, "fetch_news_headlines", return_value=["h"]), \
+         patch.object(main, "fetch_news_headlines", news or MagicMock(return_value=["h"])), \
          patch.object(main, "fetch_technical_data", return_value=dict(tech)), \
          patch.object(main, "analyze_ticker", analyze):
         await main.run_scan(bot, cfg)
@@ -153,6 +153,27 @@ async def test_a_cache_hit_is_labelled_and_an_older_wording_is_not_reused(tmp_pa
     assert (first.get("cache_hit"), again["cache_hit"], fresh.await_count) == (None, True, 1)
     await main.analyze_with_cache(cfg, "AAPL", ["h"], fresh, prompt_version="v2")
     assert fresh.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_without_news_is_still_only_kept_for_a_day(tmp_path):
+    """The version must not make an empty headline list look like a full one."""
+    cfg = _config(tmp_path)
+    fresh = AsyncMock(return_value={"signal": "BUY", "reasoning": "r"})
+    for day in (date(2026, 12, 28), date(2026, 12, 29)):
+        with patch.object(main, "date") as clock:
+            clock.today.return_value = day
+            await main.analyze_with_cache(cfg, "AAPL", [], fresh, prompt_version="v1")
+    assert fresh.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_news_fetch_does_not_stop_a_post(tmp_path):
+    cfg = _config(tmp_path)
+    analyze = _says("HOLD")
+    bot = await _scan(cfg, analyze, news=MagicMock(side_effect=RuntimeError("down")))
+    bot.send_recommendation.assert_awaited_once()
+    assert analyze.call_args.args[2] == []
 
 
 @pytest.mark.asyncio

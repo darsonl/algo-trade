@@ -478,8 +478,12 @@ async def analyze_with_cache(
     is not reused. A hit is labelled `cache_hit`: it is not a fresh judgement,
     and the analyst rule must be able to leave it out.
     """
-    headline_hash = compute_headline_hash(
-        [prompt_version, *headlines] if prompt_version else headlines)
+    headline_hash = compute_headline_hash(headlines)
+    if prompt_version:
+        # Around the headline hash, not into the list: an EMPTY list is what gets
+        # the daily salt, and a version inside it would pin one entry for good.
+        headline_hash = hashlib.sha256(
+            f"{prompt_version}:{headline_hash}".encode()).hexdigest()
     cached = queries.get_cached_analysis(config.db_path, ticker, headline_hash)
     if cached:
         logger.debug("Cache hit for %s (hash %s...)", ticker, headline_hash[:8])
@@ -933,11 +937,18 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                         earnings_date_embed = _date_str
                         earnings_date_prompt = f"{_date_str} (in {_days_until} days)"
 
-            headlines = await asyncio.to_thread(
-                fetch_news_headlines, ticker,
-                finnhub_api_key=config.finnhub_api_key,
-                alpha_vantage_api_key=config.alpha_vantage_api_key,
-            )
+            try:
+                headlines = await asyncio.to_thread(
+                    fetch_news_headlines, ticker,
+                    finnhub_api_key=config.finnhub_api_key,
+                    alpha_vantage_api_key=config.alpha_vantage_api_key,
+                )
+            except Exception as exc:
+                if config.analyst_stock_veto:
+                    raise
+                # Only the analyst reads the news, so this cannot stop a post either.
+                logger.warning("News fetch failed for %s: %s", ticker, exc)
+                headlines = []
             headline_fetches += 1
             if not headlines:
                 empty_headline_fetches += 1

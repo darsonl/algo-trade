@@ -15,7 +15,8 @@ LATE = date(2028, 1, 1)
 
 
 def _row(day, signal, excess, **kw):
-    return {"session_date": day.isoformat(), "ticker": "T", "analyst_signal": signal,
+    # One name per arm: a stock counts once per session.
+    return {"session_date": day.isoformat(), "ticker": f"T-{signal}", "has_prompt": 1, "analyst_signal": signal,
             "analyst_provider": "gemini", "analyst_model": "gemini-3.1-flash-lite",
             "cache_hit": 0, "gate_config_json": json.dumps(rule.FROZEN_GATES), "marked": 1,
             "return_pct": excess + 1.0, "benchmark_return_pct": 1.0, **kw}
@@ -91,12 +92,26 @@ def test_two_sessions_do_not_make_a_week():
     ({"analyst_model": "gemini-9"}, "model outside the registered chain"),
     ({"gate_config_json": '{"max_rsi": 80.0}'}, "gate settings differ"),
     ({"gate_config_json": None}, "gate settings differ"),
+    ({"has_prompt": 0}, "no stored prompt"),
+    ({}, "repeat of a stock that session"),
 ])
 def test_rows_that_are_left_out_are_counted(change, reason):
     odd = _row(MONDAY, "BUY", 999.0, **change)
     r = _eval(_weeks([2.0]) + [odd])
     assert r.weeks[0][1] == pytest.approx(2.0)
     assert r.excluded[reason] == 1
+
+
+def test_a_repeat_keeps_the_first_verdict_even_in_the_other_arm():
+    flip = _row(MONDAY, "HOLD", 999.0, ticker="T-BUY")
+    assert _eval(_weeks([2.0]) + [flip]).weeks[0][1] == pytest.approx(2.0)
+
+
+def test_arm_statistics_cover_only_the_sessions_in_the_spread():
+    lone = _row(MONDAY + timedelta(days=4), "BUY", 999.0)   # no stopped stock that day
+    r = _eval(_weeks(STRONG) + [lone])
+    assert r.arms["A"]["n"] == 48
+    assert [row[2] for row in r.by_name] == [48, 48]
 
 
 def _db(tmp_path):
@@ -147,3 +162,19 @@ def test_the_alert_is_posted_when_due_and_not_every_day(tmp_path):
         conn.execute("UPDATE ops_alerts SET created_at = datetime('now', '-7 days')")
         conn.commit()
     assert rule.due_alert(db, LATE) == message
+
+
+def test_a_mark_recovered_later_cannot_change_the_announced_verdict(tmp_path):
+    db = _db(tmp_path)
+    _store(db, _weeks(STRONG))
+    first = rule.due_alert(db, LATE)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("INSERT INTO ops_alerts (message, created_at) VALUES (?, datetime('now', '-7 days'))", (first,))
+        conn.execute("UPDATE shadow_outcomes SET return_pct = -50 WHERE id % 2 = 1")
+        conn.commit()
+    start, rows = rule.load(db)
+    now = rule.evaluate(rows, LATE, start)
+    assert now.fires is False
+    assert rule.due_alert(db, LATE) == first
+    text = "\n".join(analyst_rule_report.render(now, rule.announced(db)))
+    assert "as announced" in text and first in text

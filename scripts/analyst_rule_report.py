@@ -19,7 +19,7 @@ from market_time import market_session_date  # noqa: E402
 from research import analyst_rule  # noqa: E402
 
 
-def render(result) -> list[str]:
+def render(result, announced=None) -> list[str]:
     if result.start is None:
         return ["No counted session yet: no stock row carries a stored prompt."]
     out = ["Measures the analyst's BUY/not-BUY decision among stocks that passed both",
@@ -29,7 +29,11 @@ def render(result) -> list[str]:
     out += [f"  excluded, {why}: {n}" for why, n in sorted(result.excluded.items())]
     if not result.due:
         return out + ["", "Not due yet; the spread is withheld until it is."]
-    out += ["", analyst_rule.verdict_line(result), "", "weekly spread, BUY minus stopped (pp):"]
+    out += [""]
+    if announced and announced != analyst_rule.verdict_line(result):
+        out += ["THE VERDICT, as announced:", f"  {announced}",
+                "Marks recovered since then give the figures below; they do not change it.", ""]
+    out += [analyst_rule.verdict_line(result), "", "weekly spread, BUY minus stopped (pp):"]
     out += [f"  {y}-W{w:02d}  {spread:+6.2f}  ({n} sessions)"
             for (y, w), spread, n in result.weeks]
     out += [f"without the largest week: {result.without_largest_week:+.2f}pp", ""]
@@ -52,10 +56,11 @@ def main(argv=None) -> int:
         return 1
     try:
         start, rows = analyst_rule.load(db)
+        announced = analyst_rule.announced(db)
     except sqlite3.OperationalError as exc:
         print(f"This database predates the rule ({exc}). It is migrated at the next bot start.")
         return 1
-    print("\n".join(render(analyst_rule.evaluate(rows, market_session_date(), start))))
+    print("\n".join(render(analyst_rule.evaluate(rows, market_session_date(), start), announced)))
     return 0
 
 

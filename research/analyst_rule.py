@@ -76,6 +76,8 @@ def _exclusion(row) -> str | None:
         gates = None
     if gates != FROZEN_GATES:
         return "gate settings differ"
+    if not row["has_prompt"]:
+        return "no stored prompt"
     return None
 
 
@@ -91,7 +93,7 @@ def evaluate(rows, today: date, start: str | None) -> Result:
     """Apply the rule to stock candidates that passed the technical gate.
 
     `rows` need: session_date, ticker, analyst_signal, analyst_provider,
-    analyst_model, cache_hit, gate_config_json, marked (an outcome row exists or
+    analyst_model, cache_hit, gate_config_json, has_prompt, marked (an outcome row exists or
     never can), return_pct, benchmark_return_pct.
 
     Weeks are taken in order and the walk STOPS at the first unfinished one, so
@@ -107,13 +109,18 @@ def evaluate(rows, today: date, start: str | None) -> Result:
         if len(result.weeks) == WEEKS_NEEDED:
             break
         end = _week_end(week)
-        candidates, excluded = [], Counter()
+        candidates, excluded, seen = [], Counter(), set()
         for row in by_week[week]:
             reason = _exclusion(row)
+            key = (row["session_date"], row["ticker"])
+            if reason is None and key in seen:
+                # A second scan that day. One stock, one vote: the first verdict.
+                reason = "repeat of a stock that session"
             if reason:
                 excluded[reason] += 1
             else:
                 candidates.append(row)
+                seen.add(key)
         waiting = any(not r["marked"] for r in candidates)
         if today <= end or (waiting and today <= end + _MARK_PATIENCE):
             break
@@ -127,7 +134,7 @@ def evaluate(rows, today: date, start: str | None) -> Result:
             arm = "A" if row["analyst_signal"] == "BUY" else "B"
             excess = row["return_pct"] - row["benchmark_return_pct"]
             sessions[row["session_date"]][arm].append(excess)
-            week_rows.append((row["ticker"], arm, excess))
+            week_rows.append((row["session_date"], row["ticker"], arm, excess))
         spreads = [statistics.fmean(s["A"]) - statistics.fmean(s["B"])
                    for s in sessions.values() if s["A"] and s["B"]]
         excluded["sessions with an empty arm"] += len(sessions) - len(spreads)
@@ -136,7 +143,9 @@ def evaluate(rows, today: date, start: str | None) -> Result:
             result.excluded["weeks with too few sessions"] += 1
             continue
         result.weeks.append((week, statistics.fmean(spreads), len(spreads)))
-        counted += week_rows
+        # Only what the spread was computed from.
+        counted += [(t, a, e) for d, t, a, e in week_rows
+                    if sessions[d]["A"] and sessions[d]["B"]]
 
     if len(result.weeks) < WEEKS_NEEDED:
         return result
@@ -190,6 +199,7 @@ def load(db_path: str) -> tuple:
         rows = conn.execute(
             """SELECT o.session_date, o.ticker, o.analyst_signal, o.analyst_provider,
                       o.analyst_model, o.cache_hit, o.gate_config_json,
+                      o.analyst_prompt IS NOT NULL AS has_prompt,
                       (m.id IS NOT NULL OR o.reference_price IS NULL
                        OR o.reference_price <= 0) AS marked,
                       m.return_pct, m.benchmark_return_pct
@@ -197,24 +207,41 @@ def load(db_path: str) -> tuple:
                  LEFT JOIN shadow_outcomes m
                         ON m.observation_id = o.id AND m.horizon = '1w'
                 WHERE o.scan_kind = 'stock' AND o.technical_verdict = 'passed'
-                  AND o.session_date >= ?""",
+                  AND o.session_date >= ?
+                ORDER BY o.id""",
             (start,),
         ).fetchall()
     return start, rows
+
+
+def announced(db_path: str) -> str | None:
+    """The verdict as first announced. THAT is the one look.
+
+    Missing marks go on being retried for ever, so one recovered after the
+    deadline could change a later calculation. It must not change the verdict.
+    """
+    from database.models import get_cursor
+    with get_cursor(db_path) as conn:
+        row = conn.execute(
+            "SELECT message FROM ops_alerts WHERE message LIKE ? ORDER BY id LIMIT 1",
+            (ALERT_PREFIX + "%",),
+        ).fetchone()
+    return row[0] if row else None
 
 
 def due_alert(db_path: str, today: date) -> str | None:
     """The alert to post, or None. Repeats weekly: the first rule's checkpoint
     passed unnoticed for weeks because nothing announced it."""
     from database.models import get_cursor
-    start, rows = load(db_path)
-    result = evaluate(rows, today, start)
-    if not result.due:
-        return None
+    message = announced(db_path)
+    if message is None:
+        start, rows = load(db_path)
+        result = evaluate(rows, today, start)
+        return verdict_line(result) if result.due else None
     with get_cursor(db_path) as conn:
         recent = conn.execute(
             "SELECT 1 FROM ops_alerts WHERE message LIKE ?"
             " AND created_at >= datetime('now', '-6 days') LIMIT 1",
             (ALERT_PREFIX + "%",),
         ).fetchone()
-    return None if recent else verdict_line(result)
+    return None if recent else message

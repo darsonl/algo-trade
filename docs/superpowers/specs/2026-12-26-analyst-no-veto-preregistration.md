@@ -63,9 +63,9 @@ analyst sees or how rows are sampled:
   scored at one week but the prompt never says so.
 - **The prompt's wording is part of the analyst cache key**, so a verdict given to the
   old prompt is never reused, and cache hits are now labelled.
-- **Full prompt text stored** with each observation. The hash alone cannot be replayed,
+- **Full prompt text stored** with each fresh verdict. The hash alone cannot be replayed,
   and the EPS trend is stored nowhere.
-- **An analyst failure or spent quota no longer stops a post.** The row is recorded with
+- **An analyst failure, spent quota or failed news fetch no longer stops a post.** The row is recorded with
   no signal, belongs to neither arm, and is counted in the report.
 
 With every passer posted, both arms are hidden from the next session alike, which
@@ -76,10 +76,12 @@ removes the sampling bias in the old design.
 - Only 1w stock results decide. 1m, 3m, 6m, ETFs and subgroups are reported only.
 - Rows with a missing mark and cache hits are excluded and counted, never imputed. So
   are rows from a model or gate setting outside §6.
-- A mark still missing 21 days after its week ends is treated as missing for good.
+- A mark still missing 21 days after its week ends is treated as missing for good, and the
+  verdict is the one first announced: a mark recovered later cannot change it.
+- A stock counts once per session, by its first fresh verdict.
 - The report withholds the spread until the 16th week.
 - Nothing before the first counted session counts.
-- The report also shows the spread by stock name and with the largest week removed.
+- The report also shows the mean excess by stock name and arm, and the spread with the largest week removed.
   Neither can change the verdict.
 - A change to anything in §6 ends this registration.
 - The scan posts an ops alert when the 16th week is complete, and repeats it weekly, so
