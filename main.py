@@ -31,12 +31,12 @@ from process_watchdog import handle_overdue, start_watchdog, watchdog_deadline
 from database.models import get_cursor, initialize_db
 from risk import kill_switch
 from database import queries
-from research import outcomes, shadow_log
+from research import analyst_rule, outcomes, shadow_log
 from screener.universe import get_watchlist, get_top_sp500_by_fundamentals, get_universe, partition_watchlist
-from screener.fundamentals import evaluate_fundamentals, fetch_fundamental_info, fetch_eps_data, finite_number, normalize_dividend_yield, screen_price
+from screener.fundamentals import evaluate_fundamentals, fetch_fundamental_info, fetch_eps_data, finite_number, normalize_dividend_yield, pe_direction, screen_price
 from screener.technicals import passes_technical_filter, evaluate_technicals, fetch_technical_data
 from analyst.news import fetch_news_headlines
-from analyst.claude_analyst import analyze_ticker, create_analyst_client, create_fallback_client, create_fallback2_client, analyze_sell_ticker, analyze_etf_ticker
+from analyst.claude_analyst import analyze_ticker, stock_prompt_version, create_analyst_client, create_fallback_client, create_fallback2_client, analyze_sell_ticker, analyze_etf_ticker
 from analyst.model_breaker import ModelBreaker
 from screener.macro import fetch_macro_context
 from screener.exit_signals import check_exit_signals
@@ -94,9 +94,14 @@ def live_execution_banner(config: Config) -> str | None:
     )
 
 
-def should_recommend(signal: str, tech_data: dict, config: Config) -> bool:
-    """Return True only if signal is BUY and all technical filters pass."""
-    if signal != "BUY":
+def should_recommend(signal: str | None, tech_data: dict, config: Config) -> bool:
+    """Whether a STOCK is posted: the technical filters decide.
+
+    The analyst's signal is recorded and shown but stops nothing, unless
+    `analyst_stock_veto` gives it back its veto. `signal` is None when the
+    analyst could not answer. The ETF path does not come through here.
+    """
+    if config.analyst_stock_veto and signal != "BUY":
         return False
     return passes_technical_filter(tech_data, config)
 
@@ -456,6 +461,7 @@ async def analyze_with_cache(
     ticker: str,
     headlines: list[str],
     analyze_fn,
+    prompt_version: str = "",
 ) -> dict | None:
     """Shared analyst-cache + quota path for the buy and ETF scans.
 
@@ -467,12 +473,17 @@ async def analyze_with_cache(
     analyze_fn is an async zero-arg callable that builds the pass-specific
     prompt and runs the analyzer. It runs ONLY on a cache miss, so any expensive
     enrichment inside it (e.g. the buy pass's fetch_eps_data) is skipped on a hit.
+
+    `prompt_version` joins the cache key, so a verdict given to an older wording
+    is not reused. A hit is labelled `cache_hit`: it is not a fresh judgement,
+    and the analyst rule must be able to leave it out.
     """
-    headline_hash = compute_headline_hash(headlines)
+    headline_hash = compute_headline_hash(
+        [prompt_version, *headlines] if prompt_version else headlines)
     cached = queries.get_cached_analysis(config.db_path, ticker, headline_hash)
     if cached:
         logger.debug("Cache hit for %s (hash %s...)", ticker, headline_hash[:8])
-        return cached
+        return {**cached, "cache_hit": True}
 
     # D-11: quota guard — skip if all providers exhausted
     if all_providers_exhausted(config):
@@ -801,6 +812,14 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
         await outcomes.mark_due_outcomes(config)
     except Exception:
         logger.exception("Shadow outcome marking failed; continuing the scan")
+    # After the marks, which are what completes a week.
+    try:
+        rule_alert = await asyncio.to_thread(
+            analyst_rule.due_alert, config.db_path, market_session_date())
+        if rule_alert:
+            await bot.send_ops_alert(rule_alert)
+    except Exception:
+        logger.exception("Analyst-rule check failed; continuing the scan")
     queries.expire_stale_recommendations(config.db_path)
 
     watchlist_path = str(Path(__file__).parent / "watchlist.txt")
@@ -847,6 +866,7 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
     errors_posted = 0
     headline_fetches = 0
     empty_headline_fetches = 0
+    no_verdicts = 0
     scan_time = datetime.now().strftime("%H:%M")
 
     for ticker in universe:
@@ -897,7 +917,7 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                 earnings_date_prompt = None
             else:
                 _earnings_dt = datetime.fromtimestamp(_ts, tz=timezone.utc).date()
-                _today = date.today()
+                _today = market_session_date()
                 if _earnings_dt < _today:
                     # Past earnings — suppress to N/A per D-02
                     earnings_date_embed = "N/A"
@@ -911,7 +931,7 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                         earnings_date_prompt = f"{_date_str} (in {_days_until} days — proximity risk)"
                     else:
                         earnings_date_embed = _date_str
-                        earnings_date_prompt = _date_str
+                        earnings_date_prompt = f"{_date_str} (in {_days_until} days)"
 
             headlines = await asyncio.to_thread(
                 fetch_news_headlines, ticker,
@@ -927,16 +947,7 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                 # then): the cached path never uses fundamental_trend, and fetch_eps_data
                 # (quarterly_income_stmt) is a slow network call we shouldn't pay for on a
                 # hit (perf, review item 5). Per D-07/D-08.
-                trailing_pe = info.get("trailingPE")
-                forward_pe = info.get("forwardPE")
-                if trailing_pe is None or forward_pe is None or trailing_pe <= 0:
-                    pe_direction = "N/A"  # D-03: graceful N/A on missing forwardPE or zero/negative trailingPE
-                elif abs(forward_pe - trailing_pe) / abs(trailing_pe) < 0.05:
-                    pe_direction = "stable"  # D-01: ±5% stable band
-                elif forward_pe < trailing_pe:
-                    pe_direction = "expanding"   # D-02: earnings growing → multiple contracting
-                else:
-                    pe_direction = "contracting"  # D-02: earnings shrinking → multiple expanding
+                direction = pe_direction(info.get("trailingPE"), info.get("forwardPE"))
 
                 try:
                     eps_trend = await asyncio.to_thread(fetch_eps_data, yf_ticker)
@@ -948,17 +959,18 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                     eps_trend = None
 
                 fundamental_trend = {
-                    "pe_direction": pe_direction,
+                    "pe_direction": direction,
                     "eps_trend": eps_trend,
                 }
                 logger.debug("fundamental_trend for %s: pe_direction=%s, eps_quarters=%s",
-                             ticker, pe_direction, len(eps_trend) if eps_trend else 0)
+                             ticker, direction, len(eps_trend) if eps_trend else 0)
 
                 return await asyncio.to_thread(
                     analyze_ticker, ticker, info, headlines, config,
                     client, fallback_client, macro_context=macro_context,
                     fundamental_trend=fundamental_trend,  # Phase 15 SIG-07, SIG-08
                     earnings_date=earnings_date_prompt,   # Phase 16 SIG-06
+                    today=market_session_date(),
                     fallback2_client=fallback2_client,
                     on_attempt=on_attempt,
                     breaker=breaker,
@@ -974,8 +986,20 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
             tech_data = await asyncio.to_thread(fetch_technical_data, yf_ticker)
             technical_gate = evaluate_technicals(tech_data, config)
 
-            analysis = await analyze_with_cache(config, ticker, headlines, _analyze_buy)
+            try:
+                analysis = await analyze_with_cache(
+                    config, ticker, headlines, _analyze_buy,
+                    prompt_version=stock_prompt_version())
+            except Exception as exc:
+                if config.analyst_stock_veto:
+                    raise
+                # Without a veto the analyst decides nothing, so its outage must
+                # not decide either: the row goes on with no verdict.
+                logger.warning("No analyst verdict for %s: %s", ticker, exc)
+                analysis = None
             if analysis is None:
+                no_verdicts += 1
+            if analysis is None and config.analyst_stock_veto:
                 _screen_price, _screen_src = screen_price(info)
                 # Quota refused this row, not the gate: settings recorded,
                 # criterion cleared, verdict kept in its own column.
@@ -990,11 +1014,13 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                                technical_verdict=technical_gate)
                 continue  # all providers quota-exhausted
 
-            if not should_recommend(analysis["signal"], tech_data, config):
+            signal = analysis["signal"] if analysis else None
+            if not should_recommend(signal, tech_data, config):
                 # Two different refusals share one bool; the funnel needs them
                 # apart, so re-check rather than change should_recommend's
                 # return type on the live path for a research need.
-                outcome = ("rejected_signal" if analysis["signal"] != "BUY"
+                outcome = ("rejected_signal"
+                           if config.analyst_stock_veto and signal != "BUY"
                            else "rejected_technical")
                 _screen_price, _screen_src = screen_price(info)
                 # On a rejected_signal the ANALYST refused, not the technical
@@ -1016,32 +1042,37 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
 
             div_yield = normalize_dividend_yield(info.get("dividendYield"))
 
+            reasoning = (analysis["reasoning"] if analysis
+                         else "No analyst verdict: the analyst could not be reached.")
+            confidence = analysis.get("confidence") if analysis else None
+
             rec_id = queries.create_recommendation(
                 db_path=config.db_path,
                 ticker=ticker,
-                signal=analysis["signal"],
-                reasoning=analysis["reasoning"],
+                signal="BUY",  # what is proposed; the analyst's own verdict is separate
+                reasoning=reasoning,
                 price=tech_data["price"],
                 dividend_yield=div_yield,
                 # The column keeps TRAILING P/E even though the gate judges
                 # forward: changing what it means would mislabel older rows.
                 pe_ratio=info.get("trailingPE"),
                 earnings_growth=info.get("earningsGrowth"),
-                confidence=analysis.get("confidence"),
+                confidence=confidence,
             )
 
             message_id = await bot.send_recommendation(
                 rec_id=rec_id,
                 ticker=ticker,
-                signal=analysis["signal"],
-                reasoning=analysis["reasoning"],
+                signal="BUY",  # what is proposed; the analyst's own verdict is separate
+                reasoning=reasoning,
                 price=tech_data["price"],
                 dividend_yield=div_yield,
                 forward_pe=finite_number(info.get("forwardPE")),
                 peg_ratio=finite_number(info.get("pegRatio")),
-                confidence=analysis.get("confidence"),
+                confidence=confidence,
                 earnings_date=earnings_date_embed,   # NEW — Phase 16 SIG-05
                 scan_time=scan_time,                 # NEW — Phase 17 RISK-04
+                analyst_verdict=signal or "none",
             )
             queries.set_discord_message_id(config.db_path, rec_id, message_id)
             logger.info("Recommended %s", ticker)
@@ -1080,6 +1111,12 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
         await bot.send_ops_alert(
             f"All {headline_fetches} headline fetches returned 0 headlines \u2014 "
             "news pipeline may be broken (yfinance schema change or Alpha Vantage outage)."
+        )
+
+    if no_verdicts and not config.analyst_stock_veto:
+        await bot.send_ops_alert(
+            f"The analyst gave no verdict on {no_verdicts} stock(s) this scan (outage or "
+            "spent quota). Any that passed both filters were posted without one."
         )
 
     if recommendations_posted == 0:

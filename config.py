@@ -154,6 +154,10 @@ class Config:
     # would have sent 7 answerable tickers to the paid tier. See
     # analyst/model_breaker.py.
     analyst_breaker_threshold: int = _env_int("ANALYST_BREAKER_THRESHOLD", "3")
+    # Whether an analyst HOLD/SKIP stops a STOCK post. Off since 2026-12: the
+    # preregistered rule fired (docs/superpowers/reviews/2026-12-26-...). ETFs
+    # always keep the veto -- the analyst is their only filter.
+    analyst_stock_veto: bool = _env_bool("ANALYST_STOCK_VETO", "false")
     # Deadline per analyst REQUEST. Unset, both SDKs wait 600 s: on 2026-10-12
     # Gemini answered 200 OK in 60-124 s per call, the stock scan overran the
     # 22:00 ETF slot and the ETF scan was skipped. A timed-out request is not

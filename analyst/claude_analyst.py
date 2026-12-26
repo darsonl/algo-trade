@@ -2,6 +2,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+from datetime import date
 from urllib.parse import urlparse
 import anthropic
 import openai
@@ -227,8 +228,14 @@ def build_prompt(
     macro_context: dict | None = None,
     fundamental_trend: dict | None = None,  # NEW — Phase 15 SIG-07, SIG-08
     earnings_date: str | None = None,        # NEW — Phase 16 SIG-06
+    today: date | None = None,
 ) -> str:
-    """Build the analysis prompt for a single ticker."""
+    """Build the analysis prompt for a single ticker.
+
+    The wording is FROZEN while the analyst rule is collecting its sample
+    (specs/2026-12-26-analyst-no-veto-preregistration.md): a change is a new
+    registration, and `test_the_stock_prompt_is_the_registered_one` says so.
+    """
     pe = info.get("trailingPE", "N/A")
     raw_yield = info.get("dividendYield")
     div_yield = f"{normalize_dividend_yield(raw_yield):.2%}" if raw_yield is not None else "N/A"
@@ -278,9 +285,12 @@ def build_prompt(
 
     market_block = "Market Context:\n" + "\n".join(market_lines)
 
-    return f"""You are a stock analyst. Analyze the following stock and return exactly three lines.
+    today_line = f"Today: {today:%b %d, %Y}\n" if today is not None else ""
 
-Ticker: {ticker}
+    # The horizon is the one the verdict is scored on (1 week vs SPY).
+    return f"""You are a stock analyst. Judge the following stock over the next five trading days and return exactly three lines.
+
+{today_line}Ticker: {ticker}
 
 {fundamentals_block}
 
@@ -293,6 +303,28 @@ Respond with exactly this format (no extra text):
 SIGNAL: <BUY|HOLD|SKIP>
 REASONING: <2-3 sentences explaining your decision>
 CONFIDENCE: <high|medium|low>"""
+
+
+def stock_prompt_version() -> str:
+    """Identifies the stock prompt's wording: a hash of one fixed rendering.
+
+    Part of the analyst cache key, so a verdict given to an older wording is
+    never served as an answer to this one.
+    """
+    sample = build_prompt(
+        "TICKER",
+        {"trailingPE": 20.0, "forwardPE": 15.0, "pegRatio": 1.0,
+         "dividendYield": 0.01, "earningsGrowth": 0.1, "sector": "Sector",
+         "regularMarketPrice": 100.0, "fiftyTwoWeekLow": 80.0,
+         "fiftyTwoWeekHigh": 120.0},
+        ["headline"],
+        macro_context={"spy_trend_1m": "1m", "spy_trend_1y": "1y", "vix_level": "vix"},
+        fundamental_trend={"pe_direction": "contracting",
+                           "eps_trend": [{"quarter": "Q1-2026", "eps": 1.0}]},
+        earnings_date="Jan 20, 2026 (in 15 days)",
+        today=date(2026, 1, 5),
+    )
+    return hashlib.sha256(sample.encode("utf-8")).hexdigest()
 
 
 def build_etf_prompt(
@@ -527,12 +559,13 @@ def _attribute(result: dict, provider: str, model: str, prompt: str, text: str) 
 
     `provider_used` alone is not attribution: both gemini tiers are provider
     'gemini', so it cannot distinguish the 500-RPD primary from the 20-RPD
-    fallback. The prompt is stored as a hash rather than in full -- the text is
-    reconstructable from the inputs and would multiply the row size.
+    fallback. The prompt is kept in full beside its hash: the EPS trend is stored
+    nowhere else, so the text cannot be rebuilt from the row's other inputs.
     """
     result["provider_used"] = provider
     result["model_used"] = model
     result["raw_response"] = text
+    result["prompt"] = prompt
     result["prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     return result
 
@@ -616,6 +649,7 @@ def analyze_ticker(
     macro_context: dict | None = None,
     fundamental_trend: dict | None = None,  # NEW — Phase 15 SIG-07, SIG-08
     earnings_date: str | None = None,        # NEW — Phase 16 SIG-06
+    today: date | None = None,
     fallback2_client=None,
     on_attempt=None,
     breaker=None,
@@ -631,7 +665,7 @@ def analyze_ticker(
 
     # NOTE: fundamental_trend intentionally NOT in cache key — cache path short-circuits
     # before analyze_ticker in main.py (cache hits skip analyze_ticker entirely).
-    prompt = build_prompt(ticker, info, headlines, macro_context=macro_context, fundamental_trend=fundamental_trend, earnings_date=earnings_date)
+    prompt = build_prompt(ticker, info, headlines, macro_context=macro_context, fundamental_trend=fundamental_trend, earnings_date=earnings_date, today=today)
 
     if config.analyst_call_delay_s > 0:
         time.sleep(config.analyst_call_delay_s)

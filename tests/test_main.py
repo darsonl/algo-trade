@@ -28,9 +28,10 @@ def _no_active_recommendations():
 
 # --- should_recommend ---
 
-def make_cfg(max_rsi=70.0):
+def make_cfg(max_rsi=70.0, veto=False):
     c = Config()
     c.max_rsi = max_rsi
+    c.analyst_stock_veto = veto
     return c
 
 
@@ -42,12 +43,12 @@ def test_buy_signal_with_passing_technicals_recommends():
     assert should_recommend("BUY", make_tech(), make_cfg()) is True
 
 
-def test_hold_signal_does_not_recommend():
-    assert should_recommend("HOLD", make_tech(), make_cfg()) is False
+def test_hold_signal_does_not_recommend_with_the_veto_on():
+    assert should_recommend("HOLD", make_tech(), make_cfg(veto=True)) is False
 
 
-def test_skip_signal_does_not_recommend():
-    assert should_recommend("SKIP", make_tech(), make_cfg()) is False
+def test_skip_signal_does_not_recommend_with_the_veto_on():
+    assert should_recommend("SKIP", make_tech(), make_cfg(veto=True)) is False
 
 
 def test_buy_signal_with_overbought_rsi_does_not_recommend():
@@ -604,7 +605,7 @@ async def test_analyze_with_cache_returns_cached_without_calling_fn():
          patch("main.queries.set_cached_analysis") as mock_set:
         result = await analyze_with_cache(cfg, "AAPL", ["h"], analyze_fn)
 
-    assert result is cached
+    assert result == {**cached, "cache_hit": True}
     assert called == []
     mock_set.assert_not_called()
 

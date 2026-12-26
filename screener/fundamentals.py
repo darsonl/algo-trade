@@ -109,6 +109,20 @@ def fetch_fundamental_info(yf_ticker: yf.Ticker) -> dict:
     return yf_ticker.info
 
 
+def pe_direction(trailing_pe, forward_pe) -> str:
+    """Which way the MULTIPLE moves from trailing to forward earnings.
+
+    Forward below trailing means earnings are expected to grow, so the multiple
+    is CONTRACTING. The label sits directly under the two P/E lines in the
+    prompt; from Phase 15 to 2026-12 it was inverted and contradicted them.
+    """
+    if trailing_pe is None or forward_pe is None or trailing_pe <= 0:
+        return "N/A"  # D-03: missing forward P/E, or no meaningful trailing one
+    if abs(forward_pe - trailing_pe) / abs(trailing_pe) < 0.05:
+        return "stable"  # D-01: +/-5% band
+    return "contracting" if forward_pe < trailing_pe else "expanding"  # D-02
+
+
 def fetch_eps_data(yf_ticker: yf.Ticker) -> list[dict] | None:
     """Return last 4 quarters of Diluted EPS in chronological order (oldest → newest).
 

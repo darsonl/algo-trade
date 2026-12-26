@@ -230,6 +230,7 @@ async def _scan_with(patches, bot, cfg):
 @pytest.mark.asyncio
 async def test_a_non_buy_signal_is_attributed_to_the_analyst(tmp_path):
     cfg = _config(tmp_path)
+    cfg.analyst_stock_veto = True
     bot = MagicMock()
     bot.send_ops_alert = AsyncMock()
     await _scan_with(_reaches_the_technical_gate("HOLD"), bot, cfg)
@@ -316,6 +317,7 @@ async def test_a_quota_exhausted_candidate_is_priced(tmp_path):
     """Quota exhaustion depends on scan order, day and provider budget, so
     leaving these unpriced makes markability correlate with the outcome."""
     cfg = _config(tmp_path)
+    cfg.analyst_stock_veto = True
     await _run(_post_info_patches(analysis_none=True), cfg)
     assert _priced(cfg.db_path)["skipped_quota_exhausted"] == (195.9, "info.currentPrice")
 
@@ -326,6 +328,7 @@ async def test_a_signal_reject_is_priced_from_INFO_not_the_technicals(tmp_path):
     stored price must be 195.9 -- one source for every cohort. The technical
     price still exists in technicals_json; it is simply not this column."""
     cfg = _config(tmp_path)
+    cfg.analyst_stock_veto = True
     await _run(_post_info_patches(signal="HOLD"), cfg)
     assert _priced(cfg.db_path)["rejected_signal"] == (195.9, "info.currentPrice")
 
