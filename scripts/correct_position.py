@@ -47,10 +47,13 @@ def _iso_date(text: str) -> str:
 
 
 def _parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Create, correct or close one stored position.")
+    # No abbreviations: argparse would accept `--a` as --apply, and writing has
+    # to be asked for in full.
+    ap = argparse.ArgumentParser(
+        description="Create, correct or close one stored position.", allow_abbrev=False)
     commands = ap.add_subparsers(dest="action", required=True)
     for action in ("create", "correct", "close"):
-        cmd = commands.add_parser(action)
+        cmd = commands.add_parser(action, allow_abbrev=False)
         cmd.add_argument("ticker")
         cmd.add_argument("--reason", required=True, help="kept in the ops alert")
         cmd.add_argument("--db", default=None, help="database (default: the configured one)")
@@ -113,8 +116,6 @@ def main(argv=None) -> int:
             before, after = old.get(name), result.new[name]
             if before != after:
                 print(f"  {name:14} {'-' if before is None else before} -> {after}")
-        if result.old == result.new:
-            print("  no value differs from what is stored")
     if result.alert_withdrawn:
         print("  Its unanswered sell alert is withdrawn. The old buttons stay visible")
         print("  in Discord, but a click on them is refused.")

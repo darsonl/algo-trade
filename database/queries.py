@@ -661,7 +661,7 @@ def _expire_pending_sell_tx(conn, ticker: str, sell_reason: str | None = None):
 
 
 def replace_sell_alert(
-    db_path: str, *, ticker, sell_reason, price, reasoning, confidence=None,
+    db_path: str, *, ticker, sell_reason, price, reasoning, judged, confidence=None,
     instant: datetime | None = None,
 ) -> SellAlertResult:
     """Expire any unanswered sell alert for ticker and create a new one.
@@ -669,6 +669,10 @@ def replace_sell_alert(
     One transaction, and it re-checks the position first. The caller judged it
     before a price download or an analyst call, and in that time the operator
     may have rejected or approved the old alert. Their click wins.
+
+    `judged` is the position row the caller decided on. If its shares, cost or
+    dates have changed since, the alert would show and offer the wrong numbers,
+    so it is refused and the next scan judges the position again.
     """
     if sell_reason not in _SILENCE_FLAG:
         raise ValueError(f"unknown sell reason {sell_reason!r}")
@@ -679,6 +683,13 @@ def replace_sell_alert(
             return SellAlertResult(refused="no_position")
         if position[_SILENCE_FLAG[sell_reason]]:
             return SellAlertResult(refused="silenced")
+        if any(position[c] != judged[c]
+               for c in ("shares", "avg_cost_usd", "entry_date", "basis_date")):
+            return SellAlertResult(refused="changed")
+        # Again under the write lock: two overlapping processes can both have
+        # passed the early check.
+        if _sell_alert_posted_tx(conn, ticker, sell_reason, instant):
+            return SellAlertResult(refused="already_posted")
         active = conn.execute(
             """SELECT signal, status FROM recommendations
                 WHERE ticker = ? AND status IN ('pending', 'approved')""",
@@ -750,6 +761,17 @@ def clear_stop_silenced(db_path: str, ticker: str) -> None:
         )
 
 
+def _sell_alert_posted_tx(conn, ticker, sell_reason, instant) -> bool:
+    start, end = market_session_bounds_utc(instant)
+    return conn.execute(
+        """SELECT 1 FROM recommendations
+            WHERE ticker = ? AND signal = 'SELL' AND sell_reason = ?
+              AND created_at >= ? AND created_at < ?
+              AND discord_message_id IS NOT NULL LIMIT 1""",
+        (ticker, sell_reason, start, end),
+    ).fetchone() is not None
+
+
 def sell_alert_posted_this_session(
     db_path: str, ticker: str, sell_reason: str, instant: datetime | None = None
 ) -> bool:
@@ -758,16 +780,8 @@ def sell_alert_posted_this_session(
     A row with no message id never reached anyone, so it does not count and the
     next scan can try again.
     """
-    start, end = market_session_bounds_utc(instant)
     with get_cursor(db_path) as conn:
-        row = conn.execute(
-            """SELECT 1 FROM recommendations
-                WHERE ticker = ? AND signal = 'SELL' AND sell_reason = ?
-                  AND created_at >= ? AND created_at < ?
-                  AND discord_message_id IS NOT NULL LIMIT 1""",
-            (ticker, sell_reason, start, end),
-        ).fetchone()
-    return row is not None
+        return _sell_alert_posted_tx(conn, ticker, sell_reason, instant)
 
 
 def get_active_recommendation(db_path: str, ticker: str) -> sqlite3.Row | None:
@@ -814,6 +828,11 @@ _CORRECTABLE = {
 }
 
 
+# The reason travels in one ops alert, and the alert queue stops at the first
+# message Discord refuses for being over 2000 characters.
+MAX_CORRECTION_REASON = 500
+
+
 def _correctable_values(row) -> dict | None:
     if row is None:
         return None
@@ -842,6 +861,8 @@ def correct_position_tx(
         raise ValueError("a ticker is required")
     if not reason:
         raise ValueError("a reason is required")
+    if len(reason) > MAX_CORRECTION_REASON:
+        raise ValueError(f"the reason is over {MAX_CORRECTION_REASON} characters")
     unknown = set(values) - set(_CORRECTABLE)
     if unknown:
         raise ValueError(f"unknown value(s): {', '.join(sorted(unknown))}")
@@ -879,10 +900,17 @@ def correct_position_tx(
     if action == "close":
         new = None
     else:
-        # The operator is stating numbers that are right today.
-        if "basis_date" not in values and ("shares" in values or "avg_cost" in values):
-            values["basis_date"] = today
+        # New numbers are right as of today. A number that is merely repeated
+        # must not move the date: that would hide a split in between.
+        rebased = any(
+            values.get(name) not in (None, (old or {}).get(name))
+            for name in ("shares", "avg_cost")
+        )
+        if rebased:
+            values.setdefault("basis_date", today)
         new = {**(old or {}), **values}
+        if new == old:
+            raise ValueError("the position already has these values")
         if new["basis_date"] and new["basis_date"] < new["purchase_date"]:
             raise ValueError(
                 f"the basis date {new['basis_date']} is before the purchase date "
@@ -900,7 +928,7 @@ def correct_position_tx(
                 WHERE id = ?""",
             (*(new[name] for name in _CORRECTABLE), current["id"]),
         )
-        if "shares" in values or "avg_cost" in values:
+        if rebased:
             # A stored price belongs to the old basis, like the numbers above.
             conn.execute(
                 "UPDATE positions SET last_price = NULL, last_updated = NULL WHERE id = ?",

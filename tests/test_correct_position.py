@@ -124,7 +124,7 @@ def test_the_old_alert_is_withdrawn_and_the_correction_reported(db, capsys):
     _run(db, *CREATE, "--apply")
     alert = queries.replace_sell_alert(
         db, ticker="AAPL", sell_reason="stop", price=79.0, reasoning="x",
-        confidence=None, instant=NOW)
+        confidence=None, instant=NOW, judged=queries.get_open_positions(db)[0])
     capsys.readouterr()
     assert _run(db, "correct", "AAPL", "--shares", "50", "--avg-cost", "20",
                 "--reason", "5-for-1 split", "--apply") == 0
@@ -152,6 +152,8 @@ def test_the_old_alert_is_withdrawn_and_the_correction_reported(db, capsys):
     (["correct", "AAPL", "--basis-date", "2026-08-18", "--reason", "r"], "future"),
     (["correct", "AAPL", "--basis-date", "2026-08-09", "--reason", "r"], "before the purchase"),
     (["correct", "AAPL", "--shares", "5", "--reason", "  "], "reason"),
+    (["correct", "AAPL", "--shares", "5", "--reason", "x" * 501], "500"),
+    (["correct", "AAPL", "--shares", "10", "--avg-cost", "100", "--reason", "r"], "already"),
 ])
 def test_refusals_change_nothing(db, capsys, args, why):
     _run(db, *CREATE, "--apply")
@@ -202,6 +204,7 @@ def test_the_future_is_judged_in_new_york(db):
     CREATE[:-2], ["create", "AAPL", "--shares", "5", "--reason", "r"],
     ["correct", "AAPL", "--asset-type", "bond", "--reason", "r"],
     ["correct", "AAPL", "--purchase-date", "soon", "--reason", "r"],
+    [*CREATE, "--appl"], ["close", "AAPL", "--reason", "r", "--a"],
 ])
 def test_an_incomplete_command_is_a_usage_error(db, args):
     with pytest.raises(SystemExit):
@@ -229,3 +232,18 @@ def test_a_busy_database_says_try_again(db, capsys):
                       side_effect=sqlite3.OperationalError("database is locked")):
         assert _run(db, *CREATE) == 1
     assert "try again" in capsys.readouterr().out.lower()
+
+
+def test_restating_an_unchanged_number_does_not_move_the_basis_date(db):
+    """Moving it would hide a split that happened in between."""
+    _run(db, *CREATE, "--basis-date", "2026-08-11", "--apply")
+    _run(db, "correct", "AAPL", "--shares", "10", "--asset-type", "etf", "--reason", "r", "--apply")
+    p = _position(db)
+    assert (p["asset_type"], p["basis_date"]) == ("etf", "2026-08-11")
+
+
+def test_the_longest_reason_still_fits_one_discord_message(db):
+    """The alert queue stops at the first message Discord refuses."""
+    assert _run(db, *CREATE[:-1], "x" * 500, "--apply") == 0
+    assert _run(db, "correct", "AAPL", "--shares", "50", "--reason", "x" * 500, "--apply") == 0
+    assert all(len("[OPS ALERT] " + a["message"]) <= 2000 for a in _all(db, "ops_alerts"))

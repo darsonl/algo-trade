@@ -1242,7 +1242,7 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
             alert = queries.replace_sell_alert(
                 config.db_path, ticker=ticker, sell_reason="rsi_macd",
                 price=current_price, reasoning=analysis["reasoning"],
-                confidence=analysis.get("confidence"),
+                confidence=analysis.get("confidence"), judged=pos,
             )
             if alert.refused:
                 logger.info("No sell alert for %s: %s", ticker, alert.refused)
@@ -1251,6 +1251,7 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
             if alert.replaced_message_id:
                 await bot.retire_sell_message(alert.replaced_message_id)
 
+            message_id = None
             try:
                 message_id = await bot.send_sell_recommendation(
                     rec_id=rec_id,
@@ -1264,17 +1265,21 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                     confidence=analysis.get("confidence"),
                     sell_reason="rsi_macd",
                 )
+                queries.set_discord_message_id(config.db_path, rec_id, message_id)
             except Exception as exc:
                 # Nobody can answer an alert nobody saw. Expire it, or it would
-                # block the stock until tomorrow.
+                # block the stock until tomorrow. If it WAS posted and only its
+                # id was not saved, the next scan posts it again, so this copy
+                # loses its buttons first.
                 logger.error("Could not post the sell alert for %s: %s", ticker, exc)
+                if message_id:
+                    await bot.retire_sell_message(message_id)
                 queries.claim_recommendation(config.db_path, rec_id, "expired")
                 await bot.send_ops_alert(
                     f"The sell alert for {ticker} could not be posted ({type(exc).__name__}). "
                     "The next stock scan will try again."
                 )
                 continue
-            queries.set_discord_message_id(config.db_path, rec_id, message_id)
             logger.info("Sell recommendation posted for %s", ticker)
 
         except Exception as exc:

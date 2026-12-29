@@ -89,10 +89,12 @@ def _recommend(db_path, signal, *, price=100.0, sell_reason=None, asset_type="st
     return rec_id
 
 
-def _alert(db_path, reason="stop", instant=NOW, message_id=None, **kw):
+def _alert(db_path, reason="stop", instant=NOW, message_id=None, judged=None, **kw):
+    if judged is None:
+        judged = next(iter(queries.get_open_positions(db_path)), None)
     result = queries.replace_sell_alert(
         db_path, ticker="AAPL", sell_reason=reason, price=kw.get("price", 79.0),
-        reasoning="fell", confidence=None, instant=instant,
+        reasoning="fell", confidence=None, instant=instant, judged=judged,
     )
     if message_id and result.rec_id:
         queries.set_discord_message_id(db_path, result.rec_id, message_id)
@@ -664,3 +666,40 @@ async def test_a_position_sold_while_the_analyst_thought_gets_no_alert(bot, conf
         await run_scan(bot, config)
     bot.send_sell_recommendation.assert_not_awaited()
     assert _rows(db_path, "SELECT * FROM recommendations") == []
+
+
+# --- found in review: the position or the session moved under the scan ---
+
+@pytest.mark.parametrize("column,value", [
+    ("shares", 0.5), ("avg_cost_usd", 20.0), ("entry_date", "2026-08-01"),
+    ("basis_date", "2026-08-16"),
+])
+def test_a_position_changed_since_it_was_judged_gets_no_alert(db_path, column, value):
+    """Approving yesterday's alert mid-scan leaves 0.5 of 7.5 shares open: an
+    open, unsilenced position with nothing active, and the wrong share count."""
+    queries.create_position(db_path, "AAPL", 7.5, 100.0)
+    judged = queries.get_open_positions(db_path)[0]
+    with get_cursor(db_path) as conn:
+        conn.execute(f"UPDATE positions SET {column} = ?", (value,))
+    assert _alert(db_path, judged=judged).refused == "changed"
+    assert _rows(db_path, "SELECT * FROM recommendations") == []
+
+
+def test_a_second_process_cannot_replace_an_alert_just_posted(db_path):
+    """Both scans passed the early check; the write lock decides."""
+    queries.create_position(db_path, "AAPL", 5, 100.0)
+    first = _alert(db_path, message_id="m1")
+    assert _alert(db_path).refused == "already_posted"
+    assert _rec(db_path, first.rec_id)["status"] == "pending"
+    assert _alert(db_path, instant=NEXT_SESSION).refused is None
+
+
+@pytest.mark.asyncio
+async def test_an_alert_whose_message_id_was_not_saved_loses_its_buttons(bot, config, db_path):
+    """It is posted again next scan, so the first copy must not stay clickable."""
+    queries.create_position(db_path, "AAPL", 10, 150.0)
+    with patch("main.queries.set_discord_message_id", side_effect=sqlite3.OperationalError("locked")):
+        await _scan(bot, config)
+    bot.retire_sell_message.assert_awaited_once_with("m1")
+    assert _rows(db_path, "SELECT status FROM recommendations")[0]["status"] == "expired"
+    assert any("AAPL" in c.args[0] for c in bot.send_ops_alert.await_args_list)

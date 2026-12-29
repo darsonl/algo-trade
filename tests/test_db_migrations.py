@@ -357,3 +357,17 @@ def test_the_sell_columns_reach_an_existing_database():
             "SELECT shares, stop_silenced, asset_type, basis_date FROM positions").fetchone()
     # An older row does not know its kind: NULL, never a guess.
     assert row == (5.0, 0, None, None)
+
+
+def test_a_failed_sell_column_upgrade_is_not_mistaken_for_a_finished_one(monkeypatch):
+    """Swallowed, it would start a bot that cannot save any recommendation."""
+    from database import models
+
+    class _Locked:
+        def execute(self, sql, *args):
+            if sql.startswith("PRAGMA"):
+                return []
+            raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(sqlite3.OperationalError):
+        models._add_sell_columns(_Locked())

@@ -46,6 +46,23 @@ def _migrate_analyst_calls_to_per_model(conn) -> None:
     logger.info("analyst_calls migrated to per-model quota tracking")
 
 
+def _add_sell_columns(conn) -> None:
+    """Columns for the trailing stop, on databases created before it.
+
+    Asks which columns exist instead of catching OperationalError: that also
+    means "database is locked", and every new recommendation writes
+    `sell_reason`, so an upgrade that silently failed would stop all posts.
+    """
+    for table, name, declaration in (
+        ("recommendations", "sell_reason", "TEXT"),
+        ("positions", "stop_silenced", "INTEGER NOT NULL DEFAULT 0"),
+        ("positions", "asset_type", "TEXT"),
+        ("positions", "basis_date", "TEXT"),
+    ):
+        if name not in [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+
+
 def _create_active_recommendation_index(conn) -> None:
     """One live recommendation per ticker, covering `approved` as well as `pending`.
 
@@ -610,15 +627,6 @@ def initialize_db(db_path: str) -> None:
         conn.commit()
     except sqlite3.OperationalError:
         pass  # Column already exists
-    for table, column in (
-        ("recommendations", "sell_reason TEXT"),
-        ("positions", "stop_silenced INTEGER NOT NULL DEFAULT 0"),
-        ("positions", "asset_type TEXT"),
-        ("positions", "basis_date TEXT"),
-    ):
-        try:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    _add_sell_columns(conn)
+    conn.commit()
     conn.close()
