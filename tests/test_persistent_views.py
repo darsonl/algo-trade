@@ -139,7 +139,7 @@ async def test_reconstructed_buy_view_callback_updates_db(config, db_path):
                return_value=BrokerSnapshot([], [])):
         await view.approve.callback.callback(view, interaction, MagicMock())
 
-    assert get_recommendation(db_path, rec_id)["status"] == "approved"
+    assert get_recommendation(db_path, rec_id)["status"] == "completed"
     assert any(p["ticker"] == "AAPL" for p in get_open_positions(db_path))
 
 
@@ -163,7 +163,7 @@ async def test_reconstructed_sell_view_callback_updates_db(config, db_path):
     with patch("discord_bot.bot.fetch_quote", return_value=quote):
         await view.approve.callback.callback(view, interaction, MagicMock())
 
-    assert get_recommendation(db_path, rec_id)["status"] == "approved"
+    assert get_recommendation(db_path, rec_id)["status"] == "completed"
     assert len(get_open_positions(db_path)) == 0
 
 

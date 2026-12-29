@@ -9,6 +9,7 @@ initialize_db from the next, and looking. Reading the schema block would not
 have shown it — the column is right there in the CREATE statement.
 """
 import os
+import re
 import sqlite3
 from contextlib import closing
 
@@ -336,3 +337,74 @@ def test_the_upgrade_leaves_pre_existing_observations_ungated():
     assert row["ticker"] == "AAPL"
     assert row["reference_price"] == 100.0
     assert row["gate_config_json"] is None
+
+
+def _recreate_without(conn, table, *columns):
+    """The empty table as it was before `columns` existed.
+
+    Not DROP COLUMN: the SQLite on CI leaves the comment above a dropped last
+    column in place, where it swallows the closing bracket.
+    """
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
+    sql = re.sub(r"--[^\n]*", "", sql)
+    for column in columns:
+        sql, removed = re.subn(rf",\s*{column}\b[^,)]*", "", sql)
+        assert removed == 1, column
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(sql)
+    assert not set(columns) & {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def test_the_sell_columns_reach_an_existing_database():
+    """Positions and recommendations as they were before the trailing-stop work."""
+    initialize_db(DB_PATH)
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        _recreate_without(conn, "recommendations", "sell_reason")
+        _recreate_without(conn, "positions", "stop_silenced", "asset_type", "basis_date")
+        conn.execute("INSERT INTO positions (ticker, shares, avg_cost_usd) VALUES ('AAPL', 5, 100)")
+        conn.commit()
+
+    initialize_db(DB_PATH)
+    initialize_db(DB_PATH)
+
+    assert "sell_reason" in _columns("recommendations")
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        row = conn.execute(
+            "SELECT shares, stop_silenced, asset_type, basis_date FROM positions").fetchone()
+    # An older row does not know its kind: NULL, never a guess.
+    assert row == (5.0, 0, None, None)
+
+
+def test_a_failed_sell_column_upgrade_is_not_mistaken_for_a_finished_one(monkeypatch):
+    """Swallowed, it would start a bot that cannot save any recommendation."""
+    from database import models
+
+    class _Locked:
+        def execute(self, sql, *args):
+            if sql.startswith("ALTER"):
+                raise sqlite3.OperationalError("database is locked")
+            return []
+
+    with pytest.raises(sqlite3.OperationalError):
+        models._add_sell_columns(_Locked())
+
+
+def test_two_processes_can_upgrade_the_same_database_at_once():
+    """Looking and adding happen under one write lock, so the second process
+    finds the columns there instead of failing on a duplicate."""
+    from database import models
+
+    initialize_db(DB_PATH)
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        _recreate_without(conn, "recommendations", "sell_reason")
+        conn.commit()
+
+    with closing(sqlite3.connect(DB_PATH, isolation_level=None)) as first, \
+         closing(sqlite3.connect(DB_PATH, timeout=0)) as second:
+        models._add_sell_columns(first)          # not committed yet
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            models._add_sell_columns(second)     # waits here, before it looks
+        first.commit()
+        models._add_sell_columns(second)
+        second.commit()
+    assert _columns("recommendations").count("sell_reason") == 1

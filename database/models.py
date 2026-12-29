@@ -46,6 +46,27 @@ def _migrate_analyst_calls_to_per_model(conn) -> None:
     logger.info("analyst_calls migrated to per-model quota tracking")
 
 
+def _add_sell_columns(conn) -> None:
+    """Columns for the trailing stop, on databases created before it.
+
+    Asks which columns exist instead of catching OperationalError: that also
+    means "database is locked", and every new recommendation writes
+    `sell_reason`, so an upgrade that silently failed would stop all posts.
+
+    Takes the write lock before looking, so two processes starting together
+    cannot both find a column missing. The caller commits.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    for table, name, declaration in (
+        ("recommendations", "sell_reason", "TEXT"),
+        ("positions", "stop_silenced", "INTEGER NOT NULL DEFAULT 0"),
+        ("positions", "asset_type", "TEXT"),
+        ("positions", "basis_date", "TEXT"),
+    ):
+        if name not in [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+
+
 def _create_active_recommendation_index(conn) -> None:
     """One live recommendation per ticker, covering `approved` as well as `pending`.
 
@@ -319,7 +340,10 @@ def initialize_db(db_path: str) -> None:
             expires_at TEXT NOT NULL DEFAULT (datetime('now', '+24 hours')),
             discord_message_id TEXT,
             asset_type TEXT NOT NULL DEFAULT 'stock',
-            confidence TEXT
+            confidence TEXT,
+            -- Which rule posted a SELL: 'stop' or 'rsi_macd'. NULL for buys and
+            -- for older rows. Reject silences the rule named here, not both.
+            sell_reason TEXT
         );
 
         CREATE TABLE IF NOT EXISTS trades (
@@ -356,7 +380,15 @@ def initialize_db(db_path: str) -> None:
             status       TEXT NOT NULL DEFAULT 'open',
             last_price   REAL,
             last_updated TEXT,
-            sell_blocked BOOLEAN DEFAULT 0
+            sell_blocked BOOLEAN DEFAULT 0,
+            -- 1 after a stop alert is rejected. Separate from sell_blocked,
+            -- which clears on a low RSI -- where a falling stock already is.
+            stop_silenced INTEGER NOT NULL DEFAULT 0,
+            -- 'stock' or 'etf'. NULL means nobody recorded it, never a guess.
+            asset_type   TEXT,
+            -- The day shares and avg_cost_usd were last right; NULL means
+            -- entry_date. A split after it makes both numbers wrong.
+            basis_date   TEXT
         );
 
         CREATE TABLE IF NOT EXISTS analyst_calls (
@@ -599,4 +631,6 @@ def initialize_db(db_path: str) -> None:
         conn.commit()
     except sqlite3.OperationalError:
         pass  # Column already exists
+    _add_sell_columns(conn)
+    conn.commit()
     conn.close()

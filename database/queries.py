@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import math
 import sqlite3
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 
-from database.models import get_cursor
+from database.models import get_cursor, immediate_transaction
 from database.order_accounting import (
     BLOCKING_ORDER_STATUSES,
     UNRESOLVED_ORDER_STATUSES,
@@ -34,14 +36,15 @@ def create_recommendation(
     earnings_growth: float | None = None,
     asset_type: str = "stock",
     confidence: str | None = None,
+    sell_reason: str | None = None,
 ) -> int:
     """Insert a new recommendation row and return its auto-assigned id."""
     with get_cursor(db_path) as conn:
         cursor = conn.execute(
             """INSERT INTO recommendations
-                   (ticker, signal, reasoning, price, dividend_yield, pe_ratio, earnings_growth, asset_type, confidence)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (ticker, signal, reasoning, price, dividend_yield, pe_ratio, earnings_growth, asset_type, confidence),
+                   (ticker, signal, reasoning, price, dividend_yield, pe_ratio, earnings_growth, asset_type, confidence, sell_reason)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (ticker, signal, reasoning, price, dividend_yield, pe_ratio, earnings_growth, asset_type, confidence, sell_reason),
         )
         return cursor.lastrowid
 
@@ -101,6 +104,15 @@ def update_recommendation_status(db_path: str, rec_id: int, status: str) -> None
         conn.execute(
             "UPDATE recommendations SET status = ? WHERE id = ?", (status, rec_id)
         )
+
+
+def reopen_recommendation_tx(conn, rec_id: int) -> None:
+    """Return an approved recommendation to `pending`: its order was never placed."""
+    conn.execute(
+        "UPDATE recommendations SET status = 'pending' "
+        "WHERE id = ? AND status = 'approved'",
+        (rec_id,),
+    )
 
 
 def has_active_recommendation(db_path: str, ticker: str) -> bool:
@@ -168,6 +180,27 @@ def set_discord_message_id(db_path: str, rec_id: int, message_id: str) -> None:
         )
 
 
+def _stamp(instant: datetime | None) -> str:
+    """UTC text in the format of every stored timestamp, which sorts as text."""
+    return as_utc(instant).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _insert_trade_tx(
+    conn, *, recommendation_id, ticker, shares, price, order_id, side,
+    cost_basis=None, limit_price=None, order_type="market", executed_at=None,
+) -> int:
+    """The one INSERT into trades. `executed_at` defaults to now."""
+    cursor = conn.execute(
+        """INSERT INTO trades
+               (recommendation_id, ticker, shares, price, order_id, side,
+                cost_basis, limit_price, order_type, executed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (recommendation_id, ticker, shares, price, order_id, side,
+         cost_basis, limit_price, order_type, _stamp(executed_at)),
+    )
+    return cursor.lastrowid
+
+
 def create_trade(
     db_path: str,
     recommendation_id: int,
@@ -182,13 +215,11 @@ def create_trade(
 ) -> int:
     """Record an executed trade linked to recommendation_id and return the trade id."""
     with get_cursor(db_path) as conn:
-        cursor = conn.execute(
-            """INSERT INTO trades
-                   (recommendation_id, ticker, shares, price, order_id, side, cost_basis, limit_price, order_type)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (recommendation_id, ticker, shares, price, order_id, side, cost_basis, limit_price, order_type),
+        return _insert_trade_tx(
+            conn, recommendation_id=recommendation_id, ticker=ticker, shares=shares,
+            price=price, order_id=order_id, side=side, cost_basis=cost_basis,
+            limit_price=limit_price, order_type=order_type,
         )
-        return cursor.lastrowid
 
 
 def get_trade_stats(db_path: str) -> dict | None:
@@ -344,6 +375,64 @@ def set_cached_analysis(
 
 # --- Position CRUD ---
 
+# Two share counts closer than this are the same count: 0.1 + 0.2 shares sold
+# as 0.3 must close the position, not leave dust that blocks the next buy.
+SHARE_TOLERANCE = 1e-6
+
+
+def _open_position_row(conn, ticker: str):
+    return conn.execute(
+        "SELECT * FROM positions WHERE ticker = ? AND status = 'open'", (ticker,)
+    ).fetchone()
+
+
+def _open_position_tx(
+    conn, *, ticker, shares, avg_cost, purchase_date: str,
+    asset_type=None, basis_date: str | None = None,
+) -> int:
+    """Open a position, reusing the row of a stock held before.
+
+    `ticker` is UNIQUE, so a reopened stock inherits its old row. Everything
+    that described the previous holding is reset here, or a silence from last
+    year would mute the stop on a position opened today.
+    """
+    cursor = conn.execute(
+        """INSERT INTO positions
+               (ticker, shares, avg_cost_usd, entry_date, status, asset_type, basis_date)
+           VALUES (?, ?, ?, ?, 'open', ?, ?)
+           ON CONFLICT(ticker) DO UPDATE SET
+               shares=excluded.shares,
+               avg_cost_usd=excluded.avg_cost_usd,
+               entry_date=excluded.entry_date,
+               status='open',
+               last_price=NULL,
+               last_updated=NULL,
+               asset_type=excluded.asset_type,
+               basis_date=excluded.basis_date,
+               sell_blocked=0,
+               stop_silenced=0""",
+        (ticker, shares, avg_cost, purchase_date, asset_type, basis_date),
+    )
+    return cursor.lastrowid
+
+
+def _add_shares_tx(conn, ticker: str, new_shares: float, buy_price: float) -> None:
+    """Add to an open position at a weighted average cost, and touch nothing else."""
+    conn.execute(
+        """UPDATE positions
+           SET shares = shares + ?,
+               avg_cost_usd = (shares * avg_cost_usd + ? * ?) / (shares + ?)
+           WHERE ticker = ? AND status = 'open'""",
+        (new_shares, new_shares, buy_price, new_shares, ticker),
+    )
+
+
+def _close_position_tx(conn, ticker: str) -> None:
+    conn.execute(
+        "UPDATE positions SET status = 'closed' WHERE ticker = ? AND status = 'open'",
+        (ticker,),
+    )
+
 
 def create_position(
     db_path: str, ticker: str, shares: float, avg_cost_usd: float,
@@ -360,19 +449,10 @@ def create_position(
     """
     session = market_session_date(instant).isoformat()
     with get_cursor(db_path) as conn:
-        cursor = conn.execute(
-            """INSERT INTO positions (ticker, shares, avg_cost_usd, entry_date, status)
-               VALUES (?, ?, ?, ?, 'open')
-               ON CONFLICT(ticker) DO UPDATE SET
-                   shares=excluded.shares,
-                   avg_cost_usd=excluded.avg_cost_usd,
-                   entry_date=excluded.entry_date,
-                   status='open',
-                   last_price=NULL,
-                   last_updated=NULL""",
-            (ticker, shares, avg_cost_usd, session),
+        return _open_position_tx(
+            conn, ticker=ticker, shares=shares, avg_cost=avg_cost_usd,
+            purchase_date=session,
         )
-        return cursor.lastrowid
 
 
 def update_position(db_path: str, ticker: str, new_shares: float, buy_price: float) -> None:
@@ -383,13 +463,7 @@ def update_position(db_path: str, ticker: str, new_shares: float, buy_price: flo
     Only updates rows where status='open'.
     """
     with get_cursor(db_path) as conn:
-        conn.execute(
-            """UPDATE positions
-               SET shares = shares + ?,
-                   avg_cost_usd = (shares * avg_cost_usd + ? * ?) / (shares + ?)
-               WHERE ticker = ? AND status = 'open'""",
-            (new_shares, new_shares, buy_price, new_shares, ticker),
-        )
+        _add_shares_tx(conn, ticker, new_shares, buy_price)
 
 
 def get_open_positions(db_path: str) -> list[sqlite3.Row]:
@@ -413,10 +487,7 @@ def has_open_position(db_path: str, ticker: str) -> bool:
 def close_position(db_path: str, ticker: str) -> None:
     """Set status='closed' on the open position for ticker."""
     with get_cursor(db_path) as conn:
-        conn.execute(
-            "UPDATE positions SET status = 'closed' WHERE ticker = ? AND status = 'open'",
-            (ticker,),
-        )
+        _close_position_tx(conn, ticker)
 
 
 def upsert_position(db_path: str, ticker: str, shares: float, price: float) -> None:
@@ -447,6 +518,438 @@ def reset_sell_blocked(db_path: str, ticker: str) -> None:
             "UPDATE positions SET sell_blocked = 0 WHERE ticker = ? AND status = 'open'",
             (ticker,),
         )
+
+
+# ---------------------------------------------------------------------------
+# Recording buys and sales. These take a CONNECTION, because a position must
+# change in the same transaction as the recommendation behind it: a crash
+# between the two leaves a stock blocked, or a holding nobody recorded.
+# ---------------------------------------------------------------------------
+
+def record_buy_tx(
+    conn, *, recommendation_id, ticker, shares, price, asset_type, order_id,
+    limit_price, executed_at, purchase_date: date,
+) -> None:
+    """Record a buy and open the position, or add to it.
+
+    Adding keeps the first purchase date, the basis date and both silences:
+    the operator's rejection was about the holding, not about one lot of it.
+    """
+    _insert_trade_tx(
+        conn, recommendation_id=recommendation_id, ticker=ticker, shares=shares,
+        price=price, order_id=order_id, side="buy", limit_price=limit_price,
+        order_type="limit", executed_at=executed_at,
+    )
+    if _open_position_row(conn, ticker) is not None:
+        _add_shares_tx(conn, ticker, shares, price)
+    else:
+        _open_position_tx(
+            conn, ticker=ticker, shares=shares, avg_cost=price,
+            purchase_date=purchase_date.isoformat(), asset_type=asset_type,
+        )
+
+
+def record_sale_tx(
+    conn, *, recommendation_id, ticker, shares, price, order_id, executed_at,
+) -> str | None:
+    """Record a sale and reduce the position, closing it at zero.
+
+    Returns a message when the sale does not match what was stored, else None.
+    The trade is written either way: the shares were sold whatever our book
+    said. Without an open position there is no cost to record, and an invented
+    one would put a made-up return into /stats.
+    """
+    position = _open_position_row(conn, ticker)
+    _insert_trade_tx(
+        conn, recommendation_id=recommendation_id, ticker=ticker, shares=shares,
+        price=price, order_id=order_id, side="sell",
+        cost_basis=position["avg_cost_usd"] if position is not None else None,
+        executed_at=executed_at,
+    )
+    if position is None:
+        return (f"{shares:g} share(s) of {ticker} were sold, but no open position is "
+                "stored. The trade has no cost basis, so /stats leaves it out.")
+
+    remaining = position["shares"] - shares
+    if remaining > SHARE_TOLERANCE:
+        conn.execute(
+            "UPDATE positions SET shares = ? WHERE id = ?", (remaining, position["id"])
+        )
+        return None
+    _close_position_tx(conn, ticker)
+    if remaining < -SHARE_TOLERANCE:
+        return (f"{shares:g} share(s) of {ticker} were sold, but only "
+                f"{position['shares']:g} were stored. The position is now closed.")
+    return None
+
+
+class SimulatedTradeRefused(Exception):
+    """A simulated trade that cannot be recorded. Raised to undo the approval."""
+
+
+def settle_simulated(
+    conn, rec_id: int, *, side, ticker, shares, price, limit_price, instant,
+) -> None:
+    """Record a dry-run approval and complete it, in the approval's transaction.
+
+    There is no order to wait for, so nothing would ever move the row on from
+    `approved`, and it would block every later sell alert for the stock.
+
+    `complete_recommendation` is not used: it demands a finished SCHWAB status,
+    and claiming one for an order that never existed would defeat its guard.
+    """
+    if side == "buy":
+        rec = conn.execute(
+            "SELECT asset_type FROM recommendations WHERE id = ?", (rec_id,)
+        ).fetchone()
+        record_buy_tx(
+            conn, recommendation_id=rec_id, ticker=ticker, shares=shares, price=price,
+            asset_type=rec["asset_type"], order_id=None, limit_price=limit_price,
+            executed_at=instant, purchase_date=market_session_date(instant),
+        )
+    else:
+        problem = record_sale_tx(
+            conn, recommendation_id=rec_id, ticker=ticker, shares=shares, price=price,
+            order_id=None, executed_at=instant,
+        )
+        if problem:
+            # The position changed after the guards read it. A real sale is a
+            # fact to record; a simulated one can simply not have happened.
+            raise SimulatedTradeRefused(
+                f"The simulated position in {ticker} changed while this was being "
+                "approved, so nothing was recorded."
+            )
+    done = conn.execute(
+        "UPDATE recommendations SET status = 'completed' "
+        "WHERE id = ? AND status = 'approved'",
+        (rec_id,),
+    )
+    if done.rowcount != 1:
+        raise SimulatedTradeRefused(f"Recommendation {rec_id} is not approved.")
+
+
+# ---------------------------------------------------------------------------
+# Sell alerts, shared by both sell rules.
+# ---------------------------------------------------------------------------
+
+# Which position flag a rejected alert sets, and its rule then obeys.
+_SILENCE_FLAG = {"stop": "stop_silenced", "rsi_macd": "sell_blocked"}
+
+
+@dataclass(frozen=True)
+class SellAlertResult:
+    """`refused` is None when an alert was created, else why it was not."""
+
+    rec_id: int | None = None
+    replaced_message_id: str | None = None
+    refused: str | None = None
+
+
+def _expire_pending_sell_tx(conn, ticker: str, sell_reason: str | None = None):
+    """Expire the pending sell alert and return its row, or None if there is none."""
+    row = conn.execute(
+        """SELECT * FROM recommendations
+            WHERE ticker = ? AND signal = 'SELL' AND status = 'pending'
+              AND (? IS NULL OR sell_reason = ?)""",
+        (ticker, sell_reason, sell_reason),
+    ).fetchone()
+    if row is not None:
+        conn.execute(
+            "UPDATE recommendations SET status = 'expired' WHERE id = ?", (row["id"],)
+        )
+    return row
+
+
+def replace_sell_alert(
+    db_path: str, *, ticker, sell_reason, price, reasoning, judged, confidence=None,
+    instant: datetime | None = None,
+) -> SellAlertResult:
+    """Expire any unanswered sell alert for ticker and create a new one.
+
+    One transaction, and it re-checks the position first. The caller judged it
+    before a price download or an analyst call, and in that time the operator
+    may have rejected or approved the old alert. Their click wins.
+
+    `judged` is the position row the caller decided on. If its shares, cost or
+    dates have changed since, the alert would show and offer the wrong numbers,
+    so it is refused and the next scan judges the position again.
+    """
+    if sell_reason not in _SILENCE_FLAG:
+        raise ValueError(f"unknown sell reason {sell_reason!r}")
+
+    with immediate_transaction(db_path) as conn:
+        position = _open_position_row(conn, ticker)
+        if position is None:
+            return SellAlertResult(refused="no_position")
+        if position[_SILENCE_FLAG[sell_reason]]:
+            return SellAlertResult(refused="silenced")
+        if any(position[c] != judged[c]
+               for c in ("shares", "avg_cost_usd", "entry_date", "basis_date")):
+            return SellAlertResult(refused="changed")
+        # Again under the write lock: two overlapping processes can both have
+        # passed the early check.
+        if _sell_alert_posted_tx(conn, ticker, sell_reason, instant):
+            return SellAlertResult(refused="already_posted")
+        active = conn.execute(
+            """SELECT signal, status FROM recommendations
+                WHERE ticker = ? AND status IN ('pending', 'approved')""",
+            (ticker,),
+        ).fetchall()
+        if any(row["status"] == "approved" for row in active):
+            return SellAlertResult(refused="approved_exists")
+        if any(row["signal"] != "SELL" for row in active):
+            return SellAlertResult(refused="pending_buy")
+
+        replaced = _expire_pending_sell_tx(conn, ticker)
+        now = as_utc(instant)
+        cursor = conn.execute(
+            """INSERT INTO recommendations
+                   (ticker, signal, reasoning, price, confidence, sell_reason,
+                    created_at, expires_at)
+               VALUES (?, 'SELL', ?, ?, ?, ?, ?, ?)""",
+            (ticker, reasoning, price, confidence, sell_reason,
+             _stamp(now), _stamp(now + timedelta(hours=24))),
+        )
+        return SellAlertResult(
+            rec_id=cursor.lastrowid,
+            replaced_message_id=replaced["discord_message_id"] if replaced else None,
+        )
+
+
+def withdraw_sell_alert_tx(conn, ticker: str, sell_reason: str | None = None) -> str | None:
+    """Expire a pending sell alert, of one reason or any. Returns its message id."""
+    row = _expire_pending_sell_tx(conn, ticker, sell_reason)
+    return row["discord_message_id"] if row is not None else None
+
+
+def withdraw_sell_alert(
+    db_path: str, ticker: str, sell_reason: str | None = None
+) -> str | None:
+    """`withdraw_sell_alert_tx` in a transaction of its own."""
+    with immediate_transaction(db_path) as conn:
+        return withdraw_sell_alert_tx(conn, ticker, sell_reason)
+
+
+def reject_sell_alert(
+    db_path: str, rec_id: int, ticker: str, sell_reason: str | None,
+    instant: datetime | None = None,
+) -> bool:
+    """Reject a sell alert and silence the rule that posted it, together.
+
+    Returns whether this call did it. Saved as one transaction, so a scan
+    cannot post a new alert between the rejection and the silence. An alert
+    with no recorded reason predates the column, when RSI/MACD was the only
+    rule there was.
+    """
+    flag = _SILENCE_FLAG[sell_reason or "rsi_macd"]
+    with immediate_transaction(db_path) as conn:
+        if not claim_recommendation_tx(conn, rec_id, "rejected", instant=instant):
+            return False
+        conn.execute(
+            f"UPDATE positions SET {flag} = 1 WHERE ticker = ? AND status = 'open'",
+            (ticker,),
+        )
+        return True
+
+
+def clear_stop_silenced(db_path: str, ticker: str) -> None:
+    """Let the stop watch ticker again."""
+    with get_cursor(db_path) as conn:
+        conn.execute(
+            "UPDATE positions SET stop_silenced = 0 WHERE ticker = ? AND status = 'open'",
+            (ticker,),
+        )
+
+
+def _sell_alert_posted_tx(conn, ticker, sell_reason, instant) -> bool:
+    start, end = market_session_bounds_utc(instant)
+    return conn.execute(
+        """SELECT 1 FROM recommendations
+            WHERE ticker = ? AND signal = 'SELL' AND sell_reason = ?
+              AND created_at >= ? AND created_at < ?
+              AND discord_message_id IS NOT NULL LIMIT 1""",
+        (ticker, sell_reason, start, end),
+    ).fetchone() is not None
+
+
+def sell_alert_posted_this_session(
+    db_path: str, ticker: str, sell_reason: str, instant: datetime | None = None
+) -> bool:
+    """Did an alert for this reason reach Discord this session, whatever came of it?
+
+    A row with no message id never reached anyone, so it does not count and the
+    next scan can try again.
+    """
+    with get_cursor(db_path) as conn:
+        return _sell_alert_posted_tx(conn, ticker, sell_reason, instant)
+
+
+def get_active_recommendation(db_path: str, ticker: str) -> sqlite3.Row | None:
+    """The pending or approved recommendation for ticker, or None."""
+    with get_cursor(db_path) as conn:
+        return conn.execute(
+            """SELECT * FROM recommendations
+                WHERE ticker = ? AND status IN ('pending', 'approved') LIMIT 1""",
+            (ticker,),
+        ).fetchone()
+
+
+def _has_blocking_order_tx(conn, ticker: str) -> bool:
+    return any(
+        row["ticker"] == ticker
+        for row in get_orders_by_status(conn, BLOCKING_ORDER_STATUSES)
+    )
+
+
+def has_blocking_order(db_path: str, ticker: str) -> bool:
+    """Is an order for ticker still open, or its outcome unknown?"""
+    with get_cursor(db_path) as conn:
+        return _has_blocking_order_tx(conn, ticker)
+
+
+# ---------------------------------------------------------------------------
+# Correcting a position by hand (scripts/correct_position.py).
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PositionCorrection:
+    old: dict | None
+    new: dict | None
+    alert_withdrawn: bool
+
+
+# What the operator may state, and the column each value lives in.
+_CORRECTABLE = {
+    "shares": "shares",
+    "avg_cost": "avg_cost_usd",
+    "purchase_date": "entry_date",
+    "asset_type": "asset_type",
+    "basis_date": "basis_date",
+}
+
+
+# The reason travels in one ops alert, and the alert queue stops at the first
+# message Discord refuses for being over 2000 characters.
+MAX_CORRECTION_REASON = 500
+
+
+def _correctable_values(row) -> dict | None:
+    if row is None:
+        return None
+    return {name: row[column] for name, column in _CORRECTABLE.items()}
+
+
+def correct_position_tx(
+    conn, action: str, ticker: str, values: dict, reason: str,
+    instant: datetime | None = None,
+) -> PositionCorrection:
+    """Create, correct or close one position as the operator states it.
+
+    `values` holds any of shares, avg_cost, purchase_date, asset_type and
+    basis_date; dates are ISO text. Raises ValueError for every refusal, before
+    writing anything.
+
+    No trade is recorded: a correction says what is held, not what was sold.
+    """
+    values = {k: v for k, v in values.items() if v is not None}
+    reason = (reason or "").strip()
+    today = market_session_date(instant).isoformat()
+
+    if action not in ("create", "correct", "close"):
+        raise ValueError(f"unknown action {action!r}")
+    if not ticker:
+        raise ValueError("a ticker is required")
+    if not reason:
+        raise ValueError("a reason is required")
+    if len(reason) > MAX_CORRECTION_REASON:
+        raise ValueError(f"the reason is over {MAX_CORRECTION_REASON} characters")
+    unknown = set(values) - set(_CORRECTABLE)
+    if unknown:
+        raise ValueError(f"unknown value(s): {', '.join(sorted(unknown))}")
+
+    if _has_blocking_order_tx(conn, ticker):
+        raise ValueError(
+            f"an order for {ticker} is still open, or its outcome is unknown. "
+            "Settle it first; it may change this position."
+        )
+    current = _open_position_row(conn, ticker)
+    if action == "create" and current is not None:
+        raise ValueError(f"{ticker} is already open; use correct")
+    if action != "create" and current is None:
+        raise ValueError(f"there is no open position in {ticker}")
+
+    if action == "create":
+        missing = {"shares", "avg_cost", "purchase_date", "asset_type"} - set(values)
+        if missing:
+            raise ValueError(f"create also needs: {', '.join(sorted(missing))}")
+    if action == "correct" and not values:
+        raise ValueError("give at least one value to change")
+
+    for name in ("shares", "avg_cost"):
+        if name in values and not (math.isfinite(values[name]) and values[name] > 0):
+            raise ValueError(f"{name} must be a finite positive number")
+    if values.get("asset_type", "stock") not in ("stock", "etf"):
+        raise ValueError("asset_type must be stock or etf")
+    for name in ("purchase_date", "basis_date"):
+        if name in values:
+            values[name] = date.fromisoformat(values[name]).isoformat()
+            if values[name] > today:
+                raise ValueError(f"{name} {values[name]} is in the future")
+
+    old = _correctable_values(current)
+    if action == "close":
+        new = None
+    else:
+        # New numbers are right as of today. A number that is merely repeated
+        # must not move the date: that would hide a split in between.
+        rebased = any(
+            values.get(name) not in (None, (old or {}).get(name))
+            for name in ("shares", "avg_cost")
+        )
+        if rebased:
+            values.setdefault("basis_date", today)
+        new = {**(old or {}), **values}
+        if new == old:
+            raise ValueError("the position already has these values")
+        if new["basis_date"] and new["basis_date"] < new["purchase_date"]:
+            raise ValueError(
+                f"the basis date {new['basis_date']} is before the purchase date "
+                f"{new['purchase_date']}"
+            )
+
+    if action == "create":
+        _open_position_tx(conn, ticker=ticker, **new)
+    elif action == "close":
+        _close_position_tx(conn, ticker)
+    else:
+        conn.execute(
+            """UPDATE positions SET shares = ?, avg_cost_usd = ?, entry_date = ?,
+                                    asset_type = ?, basis_date = ?
+                WHERE id = ?""",
+            (*(new[name] for name in _CORRECTABLE), current["id"]),
+        )
+        if rebased:
+            # A stored price belongs to the old basis, like the numbers above.
+            conn.execute(
+                "UPDATE positions SET last_price = NULL, last_updated = NULL WHERE id = ?",
+                (current["id"],),
+            )
+
+    # Whatever it offered to sell, it was judged on the old numbers.
+    withdrawn = _expire_pending_sell_tx(conn, ticker) is not None
+
+    def _describe(state):
+        if state is None:
+            return "none"
+        return ", ".join(f"{k}={v}" for k, v in state.items())
+
+    enqueue_ops_alert(
+        conn,
+        f"Position {ticker} changed by hand ({action}). Reason: {reason}. "
+        f"Before: {_describe(old)}. After: {_describe(new)}."
+        + (" Its unanswered sell alert was withdrawn." if withdrawn else ""),
+    )
+    return PositionCorrection(old=old, new=new, alert_withdrawn=withdrawn)
 
 
 # --- Analyst quota tracking (D-11) ---

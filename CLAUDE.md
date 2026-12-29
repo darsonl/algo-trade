@@ -84,9 +84,12 @@ python main.py
                  verdict is recorded and shown but stops nothing (stocks only)
               4. Write recommendation to DB, post Discord embed with Approve/Reject buttons
           → sell pass (after buy pass): iterate open positions
+              → skip if: under one whole share, an order is open/unknown, a stop
+                alert is active, or an RSI/MACD alert was posted this session
               → check_exit_signals (RSI > threshold AND MACD bearish)
               → analyze_sell_ticker → SELL/HOLD signal
-              → Post red Discord embed with SellApproveRejectView
+              → replace_sell_alert() expires any unanswered alert, then post red
+                Discord embed with SellApproveRejectView
       → User clicks Approve → place Schwab limit order (skipped unless EXECUTION_MODE=live)
       → /scan_etf command → run_scan_etf(): ETF-only path, skips fundamental filter,
                             uses build_etf_prompt, posts ETF recommendations
@@ -241,7 +244,9 @@ python main.py
 
   This is not cosmetic. A Windows console has **QuickEdit Mode on by default** and a stray text selection suspends every write to it; the first thread to log then blocks forever **holding the `logging` module lock**, and every other thread queues behind it — including the APScheduler executor, which logs `Running job` before invoking its target. On 2026-09-12 that wedged the scheduler and silently cost a scan: process alive, all logging stopped, job never submitted. See `docs/superpowers/HANDOFF-2026-09-13.md` §2.
 - **ETF bypass**: ETFs are partitioned out of the stock scan by `partition_watchlist()` using `yfinance quoteType`. They run through `run_scan_etf()` which skips `passes_fundamental_filter` entirely and uses `build_etf_prompt` (no earnings/P/E context).
-- **sell_blocked flag**: After a rejected sell, `sell_blocked=True` prevents re-triggering the sell signal for the same position on the same day. Auto-resets when RSI drops back below threshold.
+- **sell_blocked flag**: Rejecting an RSI/MACD alert sets `sell_blocked`, which stops that rule until RSI is back at or below the threshold. Rejecting a **stop** alert sets `stop_silenced` instead (`recommendations.sell_reason` says which rule posted). They are separate because a falling stock usually has a low RSI already, so `sell_blocked` would clear at the next scan. Both clear when a position is opened, **including a stock held before** — `positions.ticker` is UNIQUE, so a reopened stock reuses its old row.
+- **An unanswered sell alert is replaced, not waited for** (trailing-stop design, Part 1, 2026-12-29: `specs/2026-12-28-trailing-stop-design.md`). `replace_sell_alert` expires the old pending SELL and inserts the new one in one transaction, after **re-checking** that the position is open, not silenced and unchanged since it was judged: the operator may click while the scan is downloading prices, and their click wins. At most one RSI/MACD alert per stock per session (`sell_alert_posted_this_session`), and only alerts with a Discord message id count, so one that failed to post is retried. Sell Reject now needs the same authorization as Approve.
+- **A dry-run approval ends as `completed`, inside `_reserve`**: `settle_simulated` records the trade, changes the position and completes the recommendation in the claim's own transaction. There is no order to wait for, so an `approved` row had nothing to retire it and blocked every later sell alert for the stock. A simulated sale whose position changed after the guards read it raises `SimulatedTradeRefused`, which undoes the approval.
 - **One scan at a time, across BOTH scan paths — one lock, not one each**: `risk/scan_lock.py`. A symbol can appear in the stock universe *and* in the ETF universe, so two concurrent scans can reach the same ticker; `ticker_recommended_today` is a read followed by a much later write with network awaits in between, the classic check-then-act race. `idx_active_rec_per_ticker` is the durable backstop but it only turns that race into an `IntegrityError`, and an aborted scan is not a good outcome either.
 
   **A scan that arrives while one is running is SKIPPED, never queued.** Running it afterwards would screen a market that has already moved on, spend analyst quota a second time, and post recommendations stamped to a moment that has passed. The slash commands answer *before* `create_task`, so the operator is told immediately rather than waiting on results that will never come.
@@ -263,7 +268,7 @@ python main.py
 
   `approval_gate()` is **one lock per running loop** (`WeakKeyDictionary`), the same trap and the same fix as `submission_gate()` — it is *wider*, spanning the whole read→evaluate→claim→submit rather than just the final read through dispatch.
 
-  **Only `submit_failed` reopens the recommendation.** An ambiguous outcome leaves it `approved` on purpose: reopening invites a second human approval and a second real order for something that may already exist. Guard 11 blocks new buys of that ticker meanwhile. `TradingHalted` is classified `submit_failed` because we *know* nothing was dispatched — the one failure where releasing the reservation is correct.
+  **Only `submit_failed` reopens the recommendation**, on the same connection that marks the order, and it **leaves the buttons alive** (`self.stop()` is skipped): the reply says to approve again, and until 2026-12-29 nothing answered until a restart. When testing this, assert `view.is_finished()` — calling a button's callback directly works even on a stopped view. An ambiguous outcome leaves it `approved` on purpose: reopening invites a second human approval and a second real order for something that may already exist. Guard 11 blocks new buys of that ticker meanwhile. `TradingHalted` is classified `submit_failed` because we *know* nothing was dispatched — the one failure where releasing the reservation is correct.
 
   **The ledger owns ceilings, not positions.** `create_trade`/`upsert_position` still run on a `submitted` outcome: the sell pass, `/positions`, `/stats` and the dupe check all read the positions table, and RISK-05 (recorded on acknowledgement, not fill) is still handled by `run_reconciliation` reporting the drift.
 
@@ -271,7 +276,7 @@ python main.py
 
   **`guard_snapshot()` is the book the guards see**: the broker in live, the SIMULATED positions table in dry run. A broker-sourced guard 12 would refuse every simulated sell (the broker holds nothing in a dry run) and guard 10 would never see a simulated holding — the guards would be evaluating a book unrelated to the one the simulation keeps.
 
-  **Dry run runs the full guard table**, including the kill switch — the old path wrapped that check in `if not dry_run`, so a halted bot still "approved" simulated buys. It writes no order row (a simulated order must not hold real capital against the ceiling) but does record the trade and position, as before.
+  **Dry run runs the full guard table**, including the kill switch — the old path wrapped that check in `if not dry_run`, so a halted bot still "approved" simulated buys. It writes no order row (a simulated order must not hold real capital against the ceiling) but does record the trade and position, in the claim's transaction.
 - **Kill switch is checked in two places on purpose**: `_call_place_order` (the sink — the single choke point every dispatch passes through, so a caller that forgets the gate still fails closed; the `place_*` wrappers that used to be its only callers were deleted as orphans, and `test_kill_switch_wiring.py::test_the_sink_is_the_only_way_into_the_broker` now pins the invariant structurally so a NEW ungated dispatch fails a test) and the approval path (inside the gate, spanning the final read through dispatch). `TradingHalted` is re-raised rather than rewrapped, because a refusal is not a broker failure and "verify in Schwab" would send an operator hunting an order that was never sent.
 - **Sells are marketable limits priced through the bid; buys stay passive**: sells price `bid * (1 - APPROVAL_SLIPPAGE_BUFFER_PCT/100)` via `marketable_sell_limit`, rounded **down** to the tick (lower = more marketable for a sell), as a **DAY** order. Buys use `buy_limit_price` — `ask * (1 + buffer)` rounded **up** — as **GTC**. The asymmetry is deliberate: a missed buy costs an opportunity, a missed sell holds the position through the decline the signal fired on. **This becomes wrong if the sell trigger stops being a momentum exit.**
 
@@ -430,11 +435,11 @@ MAX_POSITION_SIZE_USD=500
 
 ### Database Schema
 
-**`recommendations`**: ticker, signal, reasoning, price, dividend_yield, pe_ratio, earnings_growth, status (`pending`/`approved`/`rejected`/`expired`/`completed`), discord_message_id, created_at, expires_at. `idx_active_rec_per_ticker` is a **partial unique index** over `ticker WHERE status IN ('pending','approved')` — at most one live recommendation per symbol
+**`recommendations`**: ticker, signal, reasoning, price, dividend_yield, pe_ratio, earnings_growth, status (`pending`/`approved`/`rejected`/`expired`/`completed`), discord_message_id, created_at, expires_at, `sell_reason` (`stop`/`rsi_macd`; NULL for buys and older rows). `idx_active_rec_per_ticker` is a **partial unique index** over `ticker WHERE status IN ('pending','approved')` — at most one live recommendation per symbol
 
 **`trades`**: recommendation_id (FK), ticker, shares, price, order_id, executed_at, side (`buy`/`sell`)
 
-**`positions`**: ticker, shares, avg_price, created_at, updated_at, sell_blocked (bool)
+**`positions`**: ticker, shares, avg_cost_usd, entry_date, status (`open`/`closed`), last_price, last_updated, sell_blocked, `stop_silenced`, `asset_type` (`stock`/`etf`; NULL means not recorded), `basis_date` (the day shares and cost were last right; NULL means `entry_date`)
 
 **`analyst_cache`**: ticker, headline_hash (SHA-256 of headlines), signal, reasoning, confidence, created_at; `UNIQUE(ticker, headline_hash)`. It records **neither provider nor model**, so a cache hit cannot be attributed to the model that produced it — worth knowing now that quota is metered per model, and the reason research data must capture both rather than inherit this gap
 
@@ -471,6 +476,8 @@ News-provider helper: `.venv/Scripts/python.exe scripts/probe_news_providers.py`
 
 Screen-price backfill: `.venv/Scripts/python.exe scripts/backfill_screen_price.py` recovers `reference_price` for shadow rows recorded before the screen-price policy, from the `.info` dict each row already stores. Preview by default, `--apply` writes, idempotent. A script rather than an `initialize_db` migration on purpose — parsing research JSON per row is exactly the work that fails on malformed data, and an operator who cannot start the bot cannot `/halt` it either.
 
+Position correction: `.venv/Scripts/python.exe scripts/correct_position.py {create,correct,close} TICKER --reason ...` puts one stored position right after a split, a sale made in the Schwab app, or unreadable fills. Preview by default (it runs the real change and rolls back), `--apply` writes. It refuses while an order for the stock is open or unknown, withdraws the stock's unanswered sell alert, reports the change as an ops alert, and records no trade.
+
 Backups: `.venv/Scripts/python.exe scripts/backup_db.py` (`--keep N`, writes to `backups/`). Use it before anything destructive; `cp` is not safe on a WAL database.
 
 Forward marks: `.venv/Scripts/python.exe scripts/mark_outcomes.py` (`--dry-run` to look, `--max`/`--budget` to drain a backlog). Takes matured marks without running the bot.
@@ -483,9 +490,11 @@ Pre-flight helper: `.venv/Scripts/python.exe scripts/check_ops_ids.py` reports t
 
 ### Test Suite
 
-1716 tests as of 2026-12-26. Run with `.venv/Scripts/python.exe -m pytest -q` (~35s). Without a `.env` (a fresh worktree), 7 scan tests fail on `openai.OpenAIError` unless the four dummy analyst keys from `.github/workflows/ci.yml` are exported — an environment gap, not a regression.
+1814 tests as of 2026-12-29. Run with `.venv/Scripts/python.exe -m pytest -q` (~35s). Without a `.env` (a fresh worktree), 7 scan tests fail on `openai.OpenAIError` unless the four dummy analyst keys from `.github/workflows/ci.yml` are exported — an environment gap, not a regression.
 
 **When auditing whether a test is needed** (done 2026-09-15): identical test *bodies* were twice NOT duplicates — a module-local helper of the same name exercised a different gate, and `@patch` decorators carried the difference. Prove a test is load-bearing by mutating the input its name claims (flip HOLD→SELL) rather than by comparing text. And check that a mutant is *valid* before counting a kill: a mutation referencing a name not in scope fails every test with `NameError`, which proves nothing. `test_execution_mode.py::test_a_valid_dry_run_config_passes_validation` is the single positive control for every retired-setting refusal; do not re-add per-feature copies. A test that waits a fixed time for work on another THREAD is a flake (the `/halt` test did, on CI 3.11); wait for the event instead. **To stop a `@_retry` sleeping for real, patch `fn.retry.sleep`** — the wait strategy is bound at import time, so `patch("module.wait_exponential")` and even a global `time.sleep` patch are no-ops that look right while the suite still sleeps (this cost 4 s in one test before it was caught by `--durations`). Key test files:
+- `test_sell_path_repairs.py` — Part 1 of the trailing-stop design: dry-run approvals complete or undo as one transaction, buttons survive a refused order, alerts are replaced and limited to one per session, Reject is authorized and silences one rule (55 tests)
+- `test_correct_position.py` — `scripts/correct_position.py`: preview equals apply, every refusal, default basis date, the withdrawn alert (40 tests)
 - `test_analyst_no_veto.py` — stocks posted against the analyst and without it, ETFs still needing its BUY, the frozen prompt hash, cache-key versioning and hit labelling, the P/E direction computation (23 tests)
 - `test_analyst_rule.py` — the 16-week scorer: what fires, what is withheld, unfinished weeks, exclusions, one vote per stock per session, the announced verdict standing (23 tests)
 - `test_analyst_request_timeout.py` — every analyst client carries `ANALYST_REQUEST_TIMEOUT_S`, a timeout is not retried while a 503 still is, 0 fails startup, and the real openai SDK against a local slow server makes ONE request (13 tests)

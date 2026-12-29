@@ -18,7 +18,7 @@ Once a day (09:00 local by default), the bot:
 4. **Screens on technicals** — RSI (Wilder's, 14-period), price vs. 50-day MA, volume ratio.
 5. **Posts what survives** to Discord as an embed with Approve / Reject buttons.
 
-Then it does a **sell pass** over everything you already own: if RSI is above threshold **and** MACD has turned bearish, it asks the analyst whether to exit and posts a red SELL embed with its own approve/reject.
+Then it does a **sell pass** over everything you already own: if RSI is above threshold **and** MACD has turned bearish, it asks the analyst whether to exit and posts a red SELL embed with its own approve/reject. Each stock gets at most one such alert per session. An alert you don't answer is replaced at the next session if the rule still holds, and rejecting one needs the same permission as approving it.
 
 You tap a button. Only then does an order go to Schwab — and only if `DRY_RUN=false`.
 
@@ -57,7 +57,7 @@ The interesting parts of this codebase are the constraints, not the features.
 
 **Safety is the default, not a flag you remember.** `DRY_RUN=true` and `PAPER_TRADING=true` ship on. Real money requires opting in, twice. There's also a hard portfolio ceiling (`MAX_PORTFOLIO_USD`) that blocks the Approve button rather than warning about it.
 
-**Reconciliation reports; it never corrects.** Positions are recorded when Schwab *acknowledges* an order, not when it fills, so DB and broker can legitimately drift. `/reconcile` diffs them and posts an ops alert for a human. It has no code path that mutates positions to match the broker — guessing which side is right is exactly the kind of decision this system doesn't make on its own.
+**Reconciliation reports; it never corrects.** Positions are recorded when Schwab *acknowledges* an order, not when it fills, so DB and broker can legitimately drift. `/reconcile` diffs them and posts an ops alert for a human. It has no code path that mutates positions to match the broker — guessing which side is right is exactly the kind of decision this system doesn't make on its own. When a stored position is wrong (a split, a sale you made in the Schwab app), fix it with `scripts/correct_position.py`, which shows the change first and writes it only with `--apply`.
 
 **Never block the event loop.** Discord's gateway heartbeat dies if you stall the loop, and yfinance is synchronous. Every yfinance call inside an async function is wrapped in `asyncio.to_thread`. Zero exceptions.
 
