@@ -365,9 +365,30 @@ def test_a_failed_sell_column_upgrade_is_not_mistaken_for_a_finished_one(monkeyp
 
     class _Locked:
         def execute(self, sql, *args):
-            if sql.startswith("PRAGMA"):
-                return []
-            raise sqlite3.OperationalError("database is locked")
+            if sql.startswith("ALTER"):
+                raise sqlite3.OperationalError("database is locked")
+            return []
 
     with pytest.raises(sqlite3.OperationalError):
         models._add_sell_columns(_Locked())
+
+
+def test_two_processes_can_upgrade_the_same_database_at_once():
+    """Looking and adding happen under one write lock, so the second process
+    finds the columns there instead of failing on a duplicate."""
+    from database import models
+
+    initialize_db(DB_PATH)
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute("ALTER TABLE recommendations DROP COLUMN sell_reason")
+        conn.commit()
+
+    with closing(sqlite3.connect(DB_PATH, isolation_level=None)) as first, \
+         closing(sqlite3.connect(DB_PATH, timeout=0)) as second:
+        models._add_sell_columns(first)          # not committed yet
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            models._add_sell_columns(second)     # waits here, before it looks
+        first.commit()
+        models._add_sell_columns(second)
+        second.commit()
+    assert _columns("recommendations").count("sell_reason") == 1

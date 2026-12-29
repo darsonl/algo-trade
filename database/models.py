@@ -52,7 +52,11 @@ def _add_sell_columns(conn) -> None:
     Asks which columns exist instead of catching OperationalError: that also
     means "database is locked", and every new recommendation writes
     `sell_reason`, so an upgrade that silently failed would stop all posts.
+
+    Takes the write lock before looking, so two processes starting together
+    cannot both find a column missing. The caller commits.
     """
+    conn.execute("BEGIN IMMEDIATE")
     for table, name, declaration in (
         ("recommendations", "sell_reason", "TEXT"),
         ("positions", "stop_silenced", "INTEGER NOT NULL DEFAULT 0"),

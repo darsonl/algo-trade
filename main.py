@@ -1268,13 +1268,19 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                 queries.set_discord_message_id(config.db_path, rec_id, message_id)
             except Exception as exc:
                 # Nobody can answer an alert nobody saw. Expire it, or it would
-                # block the stock until tomorrow. If it WAS posted and only its
-                # id was not saved, the next scan posts it again, so this copy
-                # loses its buttons first.
+                # block the stock until tomorrow. Expire BEFORE removing any
+                # buttons: that waits on Discord, and a click could land then.
                 logger.error("Could not post the sell alert for %s: %s", ticker, exc)
+                try:
+                    if not queries.claim_recommendation(config.db_path, rec_id, "expired"):
+                        logger.info("The sell alert for %s was already answered", ticker)
+                        continue
+                except sqlite3.Error as db_exc:
+                    # Still pending with no message id, which the next scan replaces.
+                    logger.error("Could not expire the sell alert for %s: %s", ticker, db_exc)
                 if message_id:
+                    # Posted, but its id was not saved, so it will be posted again.
                     await bot.retire_sell_message(message_id)
-                queries.claim_recommendation(config.db_path, rec_id, "expired")
                 await bot.send_ops_alert(
                     f"The sell alert for {ticker} could not be posted ({type(exc).__name__}). "
                     "The next stock scan will try again."

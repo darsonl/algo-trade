@@ -703,3 +703,45 @@ async def test_an_alert_whose_message_id_was_not_saved_loses_its_buttons(bot, co
     bot.retire_sell_message.assert_awaited_once_with("m1")
     assert _rows(db_path, "SELECT status FROM recommendations")[0]["status"] == "expired"
     assert any("AAPL" in c.args[0] for c in bot.send_ops_alert.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_the_alert_is_dead_before_its_buttons_are_removed(bot, config, db_path):
+    """Removing buttons waits on Discord; a click must not succeed meanwhile."""
+    queries.create_position(db_path, "AAPL", 10, 150.0)
+    seen = []
+    bot.retire_sell_message.side_effect = lambda _id: seen.append(
+        _rows(db_path, "SELECT status FROM recommendations")[0]["status"])
+    with patch("main.queries.set_discord_message_id", side_effect=sqlite3.OperationalError("locked")):
+        await _scan(bot, config)
+    assert seen == ["expired"]
+
+
+@pytest.mark.asyncio
+async def test_an_approval_that_beat_the_failed_save_stands(bot, config, db_path):
+    queries.create_position(db_path, "AAPL", 10, 150.0)
+
+    def _approved_first(path, rec_id, _message_id):
+        queries.claim_recommendation(path, rec_id, "approved")
+        raise sqlite3.OperationalError("locked")
+
+    with patch("main.queries.set_discord_message_id", side_effect=_approved_first):
+        await _scan(bot, config)
+    assert _rows(db_path, "SELECT status FROM recommendations")[0]["status"] == "approved"
+    bot.retire_sell_message.assert_not_awaited()
+    assert not any("could not be posted" in c.args[0] for c in bot.send_ops_alert.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_an_alert_that_could_not_even_be_expired_is_replaced_next_scan(bot, config, db_path):
+    queries.create_position(db_path, "AAPL", 10, 150.0)
+    locked = sqlite3.OperationalError("locked")
+    with patch("main.queries.set_discord_message_id", side_effect=locked), \
+         patch("main.queries.claim_recommendation", side_effect=locked):
+        await _scan(bot, config)
+    bot.retire_sell_message.assert_awaited_once_with("m1")
+    assert any("AAPL" in c.args[0] for c in bot.send_ops_alert.await_args_list)
+
+    await _scan(bot, config)
+    recs = _rows(db_path, "SELECT status, discord_message_id FROM recommendations ORDER BY id")
+    assert [tuple(r.values()) for r in recs] == [("expired", None), ("pending", "m2")]
