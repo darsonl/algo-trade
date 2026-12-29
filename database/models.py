@@ -319,7 +319,10 @@ def initialize_db(db_path: str) -> None:
             expires_at TEXT NOT NULL DEFAULT (datetime('now', '+24 hours')),
             discord_message_id TEXT,
             asset_type TEXT NOT NULL DEFAULT 'stock',
-            confidence TEXT
+            confidence TEXT,
+            -- Which rule posted a SELL: 'stop' or 'rsi_macd'. NULL for buys and
+            -- for older rows. Reject silences the rule named here, not both.
+            sell_reason TEXT
         );
 
         CREATE TABLE IF NOT EXISTS trades (
@@ -356,7 +359,15 @@ def initialize_db(db_path: str) -> None:
             status       TEXT NOT NULL DEFAULT 'open',
             last_price   REAL,
             last_updated TEXT,
-            sell_blocked BOOLEAN DEFAULT 0
+            sell_blocked BOOLEAN DEFAULT 0,
+            -- 1 after a stop alert is rejected. Separate from sell_blocked,
+            -- which clears on a low RSI -- where a falling stock already is.
+            stop_silenced INTEGER NOT NULL DEFAULT 0,
+            -- 'stock' or 'etf'. NULL means nobody recorded it, never a guess.
+            asset_type   TEXT,
+            -- The day shares and avg_cost_usd were last right; NULL means
+            -- entry_date. A split after it makes both numbers wrong.
+            basis_date   TEXT
         );
 
         CREATE TABLE IF NOT EXISTS analyst_calls (
@@ -599,4 +610,15 @@ def initialize_db(db_path: str) -> None:
         conn.commit()
     except sqlite3.OperationalError:
         pass  # Column already exists
+    for table, column in (
+        ("recommendations", "sell_reason TEXT"),
+        ("positions", "stop_silenced INTEGER NOT NULL DEFAULT 0"),
+        ("positions", "asset_type TEXT"),
+        ("positions", "basis_date TEXT"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # Column already exists
     conn.close()

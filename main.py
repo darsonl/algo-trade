@@ -796,6 +796,25 @@ async def run_scan(bot: TradingBot, config: Config) -> None:
         await _run_scan_locked(bot, config)
 
 
+def _rsi_alert_skip_reason(config: Config, pos) -> str | None:
+    """Why no RSI/MACD alert could follow for this position, or None.
+
+    Asked before the price download and the analyst call, so a stock already
+    alerted this session costs neither on a repeated scan.
+    """
+    ticker = pos["ticker"]
+    if pos["shares"] < 1:
+        return "less than one whole share"
+    if queries.has_blocking_order(config.db_path, ticker):
+        return "an order is open or its outcome is unknown"
+    active = queries.get_active_recommendation(config.db_path, ticker)
+    if active is not None and active["sell_reason"] == "stop":
+        return "a stop alert is active"
+    if queries.sell_alert_posted_this_session(config.db_path, ticker, "rsi_macd"):
+        return "already alerted this session"
+    return None
+
+
 async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
     """Run the full screening pipeline and post qualifying tickers to Discord."""
     logger.info("Starting scan...")
@@ -1165,6 +1184,11 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
             continue
 
         try:
+            skip_reason = _rsi_alert_skip_reason(config, pos)
+            if skip_reason:
+                logger.info("RSI/MACD check skipped for %s: %s", ticker, skip_reason)
+                continue
+
             yf_ticker = yf.Ticker(ticker)
             tech_data = await asyncio.to_thread(fetch_technical_data, yf_ticker)
             sell_info = await asyncio.to_thread(fetch_fundamental_info, yf_ticker)
@@ -1215,29 +1239,41 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                 logger.info("Analyst says HOLD for %s", ticker)
                 continue
 
-            # Create sell recommendation
-            rec_id = queries.create_recommendation(
-                db_path=config.db_path,
-                ticker=ticker,
-                signal="SELL",
-                reasoning=analysis["reasoning"],
-                price=current_price,
-                dividend_yield=None,
-                pe_ratio=None,
+            alert = queries.replace_sell_alert(
+                config.db_path, ticker=ticker, sell_reason="rsi_macd",
+                price=current_price, reasoning=analysis["reasoning"],
                 confidence=analysis.get("confidence"),
             )
+            if alert.refused:
+                logger.info("No sell alert for %s: %s", ticker, alert.refused)
+                continue
+            rec_id = alert.rec_id
+            if alert.replaced_message_id:
+                await bot.retire_sell_message(alert.replaced_message_id)
 
-            message_id = await bot.send_sell_recommendation(
-                rec_id=rec_id,
-                ticker=ticker,
-                reasoning=analysis["reasoning"],
-                entry_price=entry_price,
-                current_price=current_price,
-                pnl_pct=pnl_pct,
-                shares=pos["shares"],
-                rsi=tech_data["rsi"],
-                confidence=analysis.get("confidence"),
-            )
+            try:
+                message_id = await bot.send_sell_recommendation(
+                    rec_id=rec_id,
+                    ticker=ticker,
+                    reasoning=analysis["reasoning"],
+                    entry_price=entry_price,
+                    current_price=current_price,
+                    pnl_pct=pnl_pct,
+                    shares=int(pos["shares"]),  # whole shares: what the button sells
+                    rsi=tech_data["rsi"],
+                    confidence=analysis.get("confidence"),
+                    sell_reason="rsi_macd",
+                )
+            except Exception as exc:
+                # Nobody can answer an alert nobody saw. Expire it, or it would
+                # block the stock until tomorrow.
+                logger.error("Could not post the sell alert for %s: %s", ticker, exc)
+                queries.claim_recommendation(config.db_path, rec_id, "expired")
+                await bot.send_ops_alert(
+                    f"The sell alert for {ticker} could not be posted ({type(exc).__name__}). "
+                    "The next stock scan will try again."
+                )
+                continue
             queries.set_discord_message_id(config.db_path, rec_id, message_id)
             logger.info("Sell recommendation posted for %s", ticker)
 

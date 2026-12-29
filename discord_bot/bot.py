@@ -198,6 +198,10 @@ def approval_gate() -> asyncio.Lock:
             _approval_gates[loop] = gate
         return gate
 
+# How long a scan waits to remove the buttons from a replaced alert. Leftover
+# buttons are refused anyway, so this buys tidiness and must not cost a scan.
+RETIRE_MESSAGE_TIMEOUT_S = 10.0
+
 _retry = retry(
     wait=wait_exponential(multiplier=1, min=2, max=30),
     stop=stop_after_attempt(3),
@@ -322,7 +326,14 @@ class ApproveRejectView(discord.ui.View):
             if self.config.dry_run:
                 # A simulated order must not reserve real capital: the row would
                 # hold the ceiling against buys that never happened, and nothing
-                # would ever resolve it.
+                # would ever resolve it. With no order to wait for, the trade is
+                # recorded and the recommendation completed right here, so a
+                # crash leaves all of it or none.
+                queries.settle_simulated(
+                    conn, self.rec_id, side="buy", ticker=self.ticker,
+                    shares=decision.shares, price=self.price,
+                    limit_price=decision.limit_price, instant=now,
+                )
                 return decision, None
 
             order_id = queries.create_order(
@@ -391,7 +402,6 @@ class ApproveRejectView(discord.ui.View):
             )
 
             if self.config.dry_run:
-                await asyncio.to_thread(self._record_position, decision, None)
                 await interaction.followup.send(
                     f"[DRY RUN] Approved: {decision.shares:g} share(s) of {self.ticker} "
                     f"at a ${decision.limit_price:.2f} limit — all guards passed, "
@@ -407,7 +417,10 @@ class ApproveRejectView(discord.ui.View):
                 )
 
         await self._report(interaction, decision, outcome)
-        self.stop()
+        # A refused order reopened the recommendation and told the operator to
+        # approve again, so the buttons have to keep answering.
+        if outcome.status != "submit_failed":
+            self.stop()
 
     async def _submit(self, decision, order_id):
         """Submit once and classify the result. Never raises.
@@ -463,14 +476,12 @@ class ApproveRejectView(discord.ui.View):
                 queries.attach_broker_order_id(conn, order_id, outcome.broker_order_id)
             elif outcome.status == "submit_failed":
                 queries.mark_order_submit_failed(conn, order_id, outcome.message)
+                queries.reopen_recommendation_tx(conn, self.rec_id)
             else:
                 queries.mark_order_submit_unknown(conn, order_id, outcome.message)
 
-        if outcome.status == "submit_failed":
-            queries.update_recommendation_status(self.config.db_path, self.rec_id, "pending")
-
-    def _record_position(self, decision, order_id: str | None) -> None:
-        """Record the trade and position, as before this change.
+    def _record_position(self, decision, order_id: str) -> None:
+        """Record a LIVE trade and position. A dry run uses `settle_simulated`.
 
         The ledger owns the CEILINGS; it does not yet own positions. The sell
         pass, /positions, /stats and the duplicate-recommendation check all
@@ -531,13 +542,15 @@ class ApproveRejectView(discord.ui.View):
 class SellApproveRejectView(discord.ui.View):
     """Discord UI view with Approve and Reject buttons for a pending sell recommendation."""
 
-    def __init__(self, rec_id: int, ticker: str, shares: float, current_price: float, config: Config):
+    def __init__(self, rec_id: int, ticker: str, shares: float, current_price: float,
+                 config: Config, sell_reason: str | None = None):
         super().__init__(timeout=None)
         self.rec_id = rec_id
         self.ticker = ticker
         self.shares = int(shares)  # Schwab expects int
         self.current_price = current_price
         self.config = config
+        self.sell_reason = sell_reason  # which rule Reject silences
         # Deterministic custom_ids (see ApproveRejectView) so a sell view re-registered
         # after restart matches the buttons on the original message.
         self.approve.custom_id = f"sell_approve:{rec_id}"
@@ -560,6 +573,15 @@ class SellApproveRejectView(discord.ui.View):
         consuming the ceiling. The row exists for the audit trail, and so that
         guard 11 can see an unresolved sell and refuse to compound it.
         """
+        try:
+            return self._reserve_tx(request, quote, broker, trading_enabled, now)
+        except queries.SimulatedTradeRefused as exc:
+            # Caught OUT here: it has to leave the transaction to roll it back.
+            return Decision(
+                allowed=False, reason_code="position_changed", message=str(exc),
+            ), None
+
+    def _reserve_tx(self, request, quote, broker, trading_enabled, now):
         with immediate_transaction(self.config.db_path) as conn:
             row = conn.execute(
                 "SELECT expires_at FROM recommendations WHERE id = ?", (self.rec_id,)
@@ -584,6 +606,11 @@ class SellApproveRejectView(discord.ui.View):
                 ), None
 
             if self.config.dry_run:
+                queries.settle_simulated(
+                    conn, self.rec_id, side="sell", ticker=self.ticker,
+                    shares=decision.shares, price=self.current_price,
+                    limit_price=None, instant=now,
+                )
                 return decision, None
 
             order_id = queries.create_order(
@@ -640,7 +667,6 @@ class SellApproveRejectView(discord.ui.View):
                 return
 
             if self.config.dry_run:
-                await asyncio.to_thread(self._settle_position, None)
                 await interaction.followup.send(
                     f"[DRY RUN] Approved: selling {self.shares} share(s) of "
                     f"{self.ticker} at ${self.current_price:.2f} — all guards passed, "
@@ -654,7 +680,8 @@ class SellApproveRejectView(discord.ui.View):
                 await asyncio.to_thread(self._settle_position, outcome.broker_order_id)
 
         await self._report(interaction, outcome)
-        self.stop()
+        if outcome.status != "submit_failed":  # see ApproveRejectView.approve
+            self.stop()
 
     async def _submit(self, decision, order_id, quote):
         """Price from the quote the GUARDS saw, submit once, classify.
@@ -694,22 +721,19 @@ class SellApproveRejectView(discord.ui.View):
         return outcome
 
     def _settle(self, order_id, outcome) -> None:
-        if order_id is not None:
-            with get_cursor(self.config.db_path) as conn:
-                if outcome.status == "submitted":
-                    queries.attach_broker_order_id(conn, order_id, outcome.broker_order_id)
-                elif outcome.status == "submit_failed":
-                    queries.mark_order_submit_failed(conn, order_id, outcome.message)
-                else:
-                    queries.mark_order_submit_unknown(conn, order_id, outcome.message)
+        with get_cursor(self.config.db_path) as conn:
+            if outcome.status == "submitted":
+                queries.attach_broker_order_id(conn, order_id, outcome.broker_order_id)
+            elif outcome.status == "submit_failed":
+                queries.mark_order_submit_failed(conn, order_id, outcome.message)
+                queries.reopen_recommendation_tx(conn, self.rec_id)
+            else:
+                queries.mark_order_submit_unknown(conn, order_id, outcome.message)
 
-        if outcome.status == "submit_failed":
-            queries.update_recommendation_status(self.config.db_path, self.rec_id, "pending")
+    def _settle_position(self, order_id: str) -> None:
+        """Record the closing trade and close the position, for a LIVE sell.
 
-    def _settle_position(self, order_id: str | None) -> None:
-        """Record the closing trade and close the position.
-
-        Only ever called for a SUBMITTED (or dry-run) sell. An ambiguous
+        Only ever called for a SUBMITTED sell. An ambiguous
         outcome must leave the position open: we do not know that it sold, and
         closing it would hide a holding the account may still have.
         """
@@ -742,18 +766,31 @@ class SellApproveRejectView(discord.ui.View):
 
     @discord.ui.button(label="Reject", style=discord.ButtonStyle.secondary, emoji="❌")
     async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
-        claimed = await asyncio.to_thread(
-            queries.claim_recommendation, self.config.db_path, self.rec_id, "rejected"
+        # Reject silences a rule that watches a real holding, so it needs the
+        # same permission as Approve.
+        denial = check_authorization(self._trade_request(interaction), self.config)
+        if denial is not None:
+            await interaction.response.send_message(denial.message, ephemeral=True)
+            return
+
+        rejected = await asyncio.to_thread(
+            queries.reject_sell_alert, self.config.db_path, self.rec_id, self.ticker,
+            self.sell_reason, _utcnow(),
         )
-        if not claimed:
+        if not rejected:
             await interaction.response.send_message(
-                f"This sell recommendation for {self.ticker} was already handled.",
+                f"This sell recommendation for {self.ticker} was already handled or has expired.",
                 ephemeral=True,
             )
             return
-        await asyncio.to_thread(queries.set_sell_blocked, self.config.db_path, self.ticker)
+        if self.sell_reason == "stop":
+            effect = ("No more stop alerts for it until it closes back above its stop. "
+                      "The RSI/MACD rule still applies.")
+        else:
+            effect = ("No more RSI/MACD alerts for it until its RSI is "
+                      f"{self.config.sell_rsi_threshold:g} or below.")
         await interaction.response.send_message(
-            f"Rejected sell for {self.ticker}. Position sell-blocked until RSI drops below threshold.",
+            f"<@{interaction.user.id}> rejected the sale of {self.ticker}. {effect}"
         )
         self.stop()
 
@@ -772,7 +809,8 @@ def build_view_for_recommendation(rec, config: Config) -> discord.ui.View:
             if pos["ticker"] == rec["ticker"]:
                 shares = pos["shares"]
                 break
-        return SellApproveRejectView(rec["id"], rec["ticker"], shares, rec["price"], config)
+        return SellApproveRejectView(rec["id"], rec["ticker"], shares, rec["price"], config,
+                                     sell_reason=rec["sell_reason"])
     return ApproveRejectView(rec["id"], rec["ticker"], rec["price"], config)
 
 
@@ -1032,13 +1070,31 @@ class TradingBot(discord.Client):
         shares: float,
         rsi: float,
         confidence: str | None = None,
+        sell_reason: str | None = None,
     ) -> str:
         """Post a sell recommendation embed with Approve/Reject buttons and return the message id."""
         channel = await self._resolve_channel()
         embed = build_sell_embed(ticker, reasoning, entry_price, current_price, pnl_pct, shares, rsi, confidence=confidence)
-        view = SellApproveRejectView(rec_id, ticker, shares, current_price, self.config)
+        view = SellApproveRejectView(rec_id, ticker, shares, current_price, self.config,
+                                     sell_reason=sell_reason)
         msg = await _send_message(channel, embed, view)
         return str(msg.id)
+
+    async def retire_sell_message(self, message_id: str) -> None:
+        """Remove the buttons from a sell alert that was replaced or withdrawn.
+
+        Cosmetic, so it is bounded and never raises: the recommendation is
+        already expired, and a click on a leftover button is refused.
+        """
+        async def _remove():
+            channel = await self._resolve_channel()
+            await channel.get_partial_message(int(message_id)).edit(view=None)
+
+        try:
+            await asyncio.wait_for(_remove(), timeout=RETIRE_MESSAGE_TIMEOUT_S)
+        except Exception as exc:
+            logger.warning("Could not remove the buttons from message %s: %s",
+                           message_id, exc or type(exc).__name__)
 
     async def send_etf_recommendation(
         self,

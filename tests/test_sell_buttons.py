@@ -118,7 +118,7 @@ async def test_sell_approve_updates_recommendation_status(config, mock_interacti
     await _get_approve_callback(view)(view, mock_interaction, MagicMock())
 
     rec = get_recommendation(db_path, rec_id)
-    assert rec["status"] == "approved"
+    assert rec["status"] == "completed"
 
 
 @pytest.mark.asyncio

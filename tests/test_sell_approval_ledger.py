@@ -327,7 +327,7 @@ async def test_dry_run_sizes_the_sell_against_SIMULATED_positions():
     await _approve(_view(config, rec_id), _interaction(),
                    snapshot=BrokerSnapshot(positions=[], working_orders=[]))
 
-    assert _rec_status(config.db_path, rec_id) == "approved"
+    assert _rec_status(config.db_path, rec_id) == "completed"
     assert _positions(config.db_path) == []          # closed, as before
 
 

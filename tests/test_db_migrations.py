@@ -336,3 +336,24 @@ def test_the_upgrade_leaves_pre_existing_observations_ungated():
     assert row["ticker"] == "AAPL"
     assert row["reference_price"] == 100.0
     assert row["gate_config_json"] is None
+
+
+def test_the_sell_columns_reach_an_existing_database():
+    """Positions and recommendations as they were before the trailing-stop work."""
+    initialize_db(DB_PATH)
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute("ALTER TABLE recommendations DROP COLUMN sell_reason")
+        for column in ("stop_silenced", "asset_type", "basis_date"):
+            conn.execute(f"ALTER TABLE positions DROP COLUMN {column}")
+        conn.execute("INSERT INTO positions (ticker, shares, avg_cost_usd) VALUES ('AAPL', 5, 100)")
+        conn.commit()
+
+    initialize_db(DB_PATH)
+    initialize_db(DB_PATH)
+
+    assert "sell_reason" in _columns("recommendations")
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        row = conn.execute(
+            "SELECT shares, stop_silenced, asset_type, basis_date FROM positions").fetchone()
+    # An older row does not know its kind: NULL, never a guess.
+    assert row == (5.0, 0, None, None)

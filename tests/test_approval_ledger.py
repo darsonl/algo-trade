@@ -327,7 +327,7 @@ async def test_dry_run_writes_no_order_row():
     await _approve(_view(config, rec_id), _interaction())
 
     assert _orders(config.db_path) == []
-    assert _rec_status(config.db_path, rec_id) == "approved"
+    assert _rec_status(config.db_path, rec_id) == "completed"
 
 
 # --- the approval gate ---
