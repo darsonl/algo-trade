@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
 from datetime import date, datetime
 
 from database import queries
@@ -63,6 +62,12 @@ async def run_stop_check(bot, config, instant: datetime | None = None) -> set[st
         except Exception as exc:
             logger.exception("Stop check failed for %s; continuing", ticker)
             outcome = ("unknown", f"the check failed ({type(exc).__name__})")
+            if ticker in split:
+                # Not "unknown": an old alert may still be open, offering a
+                # share count that is wrong.
+                outcome = ("split", "it split, but the check then failed "
+                                    f"({type(exc).__name__}). DO NOT approve an older sell "
+                                    f"alert for it. {_correct_with(ticker)}")
         if outcome is not None:
             found.append((outcome[0], ticker, outcome[1]))
 
@@ -109,17 +114,10 @@ async def _check_position(bot, config, pos, instant, split) -> tuple[str, str] |
         return _CHANGED
 
     if result.state == "split":
-        detail = (f"{result.reason}. Correct it with "
-                  f"`scripts/correct_position.py correct {ticker}`")
-        try:
-            message_id = queries.withdraw_sell_alert(db_path, ticker)
-        except sqlite3.Error as exc:
-            logger.error("Could not withdraw the sell alert for %s: %s", ticker, exc)
-            return "split", (f"{detail}. DO NOT approve an older sell alert for it: "
-                             "withdrawing it failed, and its share count is wrong")
+        message_id = queries.withdraw_sell_alert(db_path, ticker)
         if message_id:
             await bot.retire_sell_message(message_id)
-        return "split", detail
+        return "split", f"{result.reason}. {_correct_with(ticker)}"
     if result.state == "unknown":
         return "unknown", result.reason
     if result.state == "not_due":
@@ -172,6 +170,10 @@ async def _alert(bot, config, pos, result: StopResult, instant) -> tuple[str, st
         ),
     )
     return ("failed" if outcome == "failed" else "alerted"), result.reason
+
+
+def _correct_with(ticker: str) -> str:
+    return f"Correct it with `scripts/correct_position.py correct {ticker}`"
 
 
 def _summary(found: list[tuple[str, str, str]]) -> str:

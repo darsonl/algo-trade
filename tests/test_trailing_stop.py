@@ -35,6 +35,11 @@ def test_rounding_noise_on_an_expensive_stock_does_not_hide_a_due_stop():
     assert _judge([1280.699951171875, 1024.57]).state == "not_due"
 
 
+def test_a_close_just_above_an_expensive_stop_is_not_due():
+    # $10,000.01 and $8,000.01: the stop is $8,000.008, a fifth of a cent below.
+    assert _judge([10000.009765625, 8000.009765625]).state == "not_due"
+
+
 def test_the_percentage_is_the_setting_not_a_constant():
     assert _judge([100.0, 85.0], pct=10.0).state == "due"
     assert _judge([100.0, 85.0], pct=20.0).state == "not_due"

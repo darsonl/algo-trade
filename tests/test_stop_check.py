@@ -186,10 +186,11 @@ async def test_a_split_withdraws_either_alert_and_asks_for_a_correction(
 
 
 @pytest.mark.asyncio
-async def test_a_split_is_reported_even_if_withdrawing_fails(bot, config, db_path):
+@pytest.mark.parametrize("step", ["withdraw_sell_alert", "position_changed"])
+async def test_a_split_is_reported_whatever_fails_next(bot, config, db_path, step):
     _hold(db_path)
     _pending(db_path)
-    with patch("risk.stop_check.queries.withdraw_sell_alert",
+    with patch(f"risk.stop_check.queries.{step}",
                side_effect=sqlite3.OperationalError("locked")):
         assert await _check(bot, config, SPLIT) == {"AAPL"}
     assert "1 split, needs a correction" in _summary(bot)

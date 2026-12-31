@@ -15,9 +15,9 @@ from screener.daily_prices import DailyPrices
 
 # Yahoo's closes are 32-bit floats: 341.54 arrives as 341.5400085. Compared raw,
 # a close exactly on the stop could land on either side of it. The error grows
-# with the price (up to 6e-8 of it, in the close and in the high alike), so the
-# allowance is a share of the price. It is under a cent below $40,000.
-_FLOAT32_TOLERANCE = 2.5e-7
+# with the price, so the allowance is a share of it: at most 2**-24 in the close
+# and as much again in the high. No larger, or a close a cent above would count.
+_FLOAT32_TOLERANCE = 1.2e-7
 
 
 @dataclass(frozen=True)
