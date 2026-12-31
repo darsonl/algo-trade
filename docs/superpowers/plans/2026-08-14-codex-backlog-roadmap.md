@@ -176,6 +176,10 @@ answerable without the harness from C.
 
 ### Finding 9 — protective stop: WON'T FIX (decided 2026-08-14)
 
+> **REVERSED by the operator on 2026-12-27.** A 20% trailing stop is designed in
+> `../specs/2026-12-28-trailing-stop-design.md` and built, off by default. The text below
+> is kept as the record of the earlier decision.
+
 Codex recommends adding a maximum-loss stop, trailing exits, and time stops, on the grounds
 that the RSI+MACD exit is a profit-taking pattern that never fires on a steadily declining
 position.

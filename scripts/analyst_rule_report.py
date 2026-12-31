@@ -10,13 +10,39 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import Config  # noqa: E402
+from database.models import get_cursor  # noqa: E402
 from market_time import market_session_date  # noqa: E402
 from research import analyst_rule  # noqa: E402
+
+
+def stop_sales(db_path: str, start: str | None) -> list[str]:
+    """Stop sales since the first counted session, one line each.
+
+    Disclosed because a stock can be evaluated again once it is sold, which can
+    add observations. Read from `trades`: a completed recommendation may belong
+    to an order that sold nothing.
+    """
+    if start is None:
+        return []
+    with get_cursor(db_path) as conn:
+        rows = conn.execute(
+            """SELECT t.ticker, t.shares, t.executed_at, t.order_id
+                 FROM trades t JOIN recommendations r ON r.id = t.recommendation_id
+                WHERE t.side = 'sell' AND r.sell_reason = 'stop'
+                ORDER BY t.executed_at, t.id""").fetchall()
+    out = []
+    for r in rows:
+        day = market_session_date(datetime.fromisoformat(r["executed_at"])).isoformat()
+        if day >= start:
+            out.append(f"  {day}  {r['ticker']:6} {r['shares']:g} shares"
+                       + ("" if r["order_id"] else "  (simulated)"))
+    return ["", f"stop sales since then:  {len(out)}", *out]
 
 
 def render(result, announced=None) -> list[str]:
@@ -57,10 +83,12 @@ def main(argv=None) -> int:
     try:
         start, rows = analyst_rule.load(db)
         announced = analyst_rule.announced(db)
+        sales = stop_sales(db, start)
     except sqlite3.OperationalError as exc:
         print(f"This database predates the rule ({exc}). It is migrated at the next bot start.")
         return 1
-    print("\n".join(render(analyst_rule.evaluate(rows, market_session_date(), start), announced)))
+    result = analyst_rule.evaluate(rows, market_session_date(), start)
+    print("\n".join(render(result, announced) + sales))
     return 0
 
 

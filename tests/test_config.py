@@ -185,3 +185,23 @@ def test_the_approver_allowlist_is_separate_from_the_ops_allowlist(monkeypatch):
     c = config_module.Config()
     assert c.ops_user_ids == "111"
     assert c.allowed_discord_user_ids == "222"
+
+
+# --- trailing stop ---
+
+def test_stop_alerts_default_to_off_at_twenty_percent(monkeypatch):
+    from config import Config
+    monkeypatch.delenv("STOP_ALERTS_ENABLED", raising=False)
+    monkeypatch.delenv("TRAILING_STOP_PCT", raising=False)
+    c = Config()
+    assert (c.stop_alerts_enabled, c.trailing_stop_pct) == (False, 20.0)
+
+
+@pytest.mark.parametrize("bad", ["0", "-5", "100", "nan"])
+def test_an_impossible_stop_percentage_fails_startup(monkeypatch, bad):
+    from config import Config
+    monkeypatch.setenv("TRAILING_STOP_PCT", bad)
+    monkeypatch.delenv("DRY_RUN", raising=False)
+    monkeypatch.delenv("PAPER_TRADING", raising=False)
+    with pytest.raises(ValueError, match="TRAILING_STOP_PCT"):
+        Config().validate()

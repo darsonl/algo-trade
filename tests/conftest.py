@@ -53,6 +53,12 @@ def _assume_a_fresh_schwab_login():
 
 
 @pytest.fixture(autouse=True)
+def _stop_alerts_off(monkeypatch):
+    """`Config()` reads the developer's .env, where stop alerts may be on."""
+    monkeypatch.setenv("STOP_ALERTS_ENABLED", "false")
+
+
+@pytest.fixture(autouse=True)
 def _keep_the_archive_out_of_the_project(tmp_path_factory, monkeypatch):
     """Ranking tests feed made-up `.info` sheets; none may reach the real archive."""
     monkeypatch.setattr(info_archive, "ARCHIVE_DIR", tmp_path_factory.mktemp("snapshots"))

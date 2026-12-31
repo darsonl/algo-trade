@@ -1,7 +1,18 @@
 """Position summary helper -- fetches live prices and computes P&L for open positions."""
 
+import math
+
 import yfinance as yf
 from database.queries import get_open_positions
+
+
+def fetch_last_price(ticker: str) -> float | None:
+    """The latest price, or None if it cannot be read."""
+    try:
+        price = float(yf.Ticker(ticker).fast_info.last_price)
+    except Exception:
+        return None
+    return price if math.isfinite(price) and price > 0 else None
 
 
 def get_position_summary(db_path: str) -> list[dict]:
@@ -14,9 +25,8 @@ def get_position_summary(db_path: str) -> list[dict]:
     results = []
     for pos in positions:
         ticker = pos["ticker"]
-        try:
-            current_price = yf.Ticker(ticker).fast_info.last_price
-        except Exception:
+        current_price = fetch_last_price(ticker)
+        if current_price is None:
             current_price = pos["last_price"]  # may be None
         pnl_pct = None
         pnl_usd = None

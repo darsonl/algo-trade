@@ -186,3 +186,35 @@ async def test_register_persistent_views_adds_pending(config, db_path):
     assert mock_add_view.call_count == 2
     message_ids = {kw["message_id"] for _args, kw in mock_add_view.call_args_list}
     assert message_ids == {111, 222}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current, expected", [(75.0, 75.0), (None, 79.0)])
+async def test_a_stop_alert_and_its_restored_buttons_both_silence_the_stop(
+        tmp_path, current, expected):
+    """Reject must silence the stop, not the RSI rule, also after a restart."""
+    from datetime import date
+
+    from risk.trailing_stop import StopResult
+
+    config = Config()
+    config.db_path = str(tmp_path / "v.db")
+    initialize_db(config.db_path)
+    bot = TradingBot(config)
+    bot._resolve_channel = AsyncMock()
+    result = StopResult(state="due", reason="r", judged=True, highest_close=100.0,
+                        highest_date=date(2026, 8, 12), stop_price=80.0, last_close=79.0,
+                        last_date=date(2026, 8, 14))
+    with patch("discord_bot.bot._send_message", new=AsyncMock()) as send:
+        send.return_value.id = 77
+        assert await bot.send_stop_alert(
+            rec_id=5, ticker="AAPL", result=result, current_price=current,
+            entry_price=90.0, shares=7) == "77"
+    view = send.await_args.args[2]
+    assert (view.sell_reason, view.shares, view.current_price) == ("stop", 7, expected)
+
+    restored = build_view_for_recommendation(
+        {"id": 5, "ticker": "AAPL", "signal": "SELL", "price": 79.0, "sell_reason": "stop"},
+        config)
+    assert restored.sell_reason == "stop"
+    assert restored.reject.custom_id == view.reject.custom_id

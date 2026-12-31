@@ -131,6 +131,34 @@ def intended_session_date(instant: datetime | None = None) -> date:
     return _nyse_calendar(minute).minute_to_session(minute, direction="next").date()
 
 
+def last_completed_session(instant: datetime | None = None) -> date:
+    """The most recent session whose close is at or before `instant`.
+
+    Not "yesterday": it is Friday on a Monday morning, and from 13:00 ET on a
+    half day it is that same day.
+    """
+    import pandas as pd
+
+    minute = pd.Timestamp(as_utc(instant))
+    calendar = _nyse_calendar(minute)
+    session = calendar.date_to_session(
+        pd.Timestamp(market_session_date(instant)), direction="previous")
+    if calendar.session_close(session) > minute:
+        session = calendar.previous_session(session)
+    return session.date()
+
+
+def sessions_between(start: date, end: date) -> list[date]:
+    """Every session from start to end, inclusive. Empty when start is after end."""
+    import pandas as pd
+
+    if start > end:
+        return []
+    calendar = _nyse_calendar(pd.Timestamp(end, tz="UTC"))
+    return [s.date() for s in
+            calendar.sessions_in_range(pd.Timestamp(start), pd.Timestamp(end))]
+
+
 def is_trading_session(instant: datetime | None = None) -> bool:
     """True when `instant` falls on a day the NYSE actually trades.
 

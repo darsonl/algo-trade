@@ -178,3 +178,40 @@ def test_a_mark_recovered_later_cannot_change_the_announced_verdict(tmp_path):
     assert rule.due_alert(db, LATE) == first
     text = "\n".join(analyst_rule_report.render(now, rule.announced(db)))
     assert "as announced" in text and first in text
+
+
+# --- stop sales are disclosed ---
+
+def _sale(db, reason, executed_at, order_id=None, side="sell"):
+    with closing(sqlite3.connect(db)) as conn:
+        cur = conn.execute(
+            "INSERT INTO recommendations (ticker, signal, reasoning, price, status, sell_reason,"
+            " expires_at) VALUES ('AAPL', 'SELL', 'r', 1, 'completed', ?, 'x')", (reason,))
+        conn.execute(
+            "INSERT INTO trades (recommendation_id, ticker, shares, price, order_id, side,"
+            " executed_at) VALUES (?, 'AAPL', 7, 80, ?, ?, ?)",
+            (cur.lastrowid, order_id, side, executed_at))
+        conn.commit()
+
+
+def test_stop_sales_since_the_first_session_are_listed(tmp_path):
+    db = _db(tmp_path)
+    _sale(db, "stop", "2027-01-05 02:00:00")              # still 01-04 in New York
+    _sale(db, "stop", "2027-01-05 15:00:00")
+    _sale(db, "stop", "2027-01-06 15:00:00", order_id="99")
+    _sale(db, "rsi_macd", "2027-01-06 15:00:00")
+    _sale(db, "stop", "2027-01-06 15:00:00", side="buy")
+    assert analyst_rule_report.stop_sales(db, "2027-01-05") == [
+        "", "stop sales since then:  2",
+        "  2027-01-05  AAPL   7 shares  (simulated)",
+        "  2027-01-06  AAPL   7 shares"]
+
+
+def test_the_report_prints_stop_sales_only_once_the_test_has_begun(tmp_path, capsys):
+    db = _db(tmp_path)
+    _sale(db, "stop", "2027-01-05 15:00:00")
+    assert analyst_rule_report.main(["--db", db]) == 0
+    assert "stop sales" not in capsys.readouterr().out
+    _store(db, [_row(date(2026, 12, 28), "BUY", 1.0)])
+    assert analyst_rule_report.main(["--db", db]) == 0
+    assert "stop sales since then:  1" in capsys.readouterr().out

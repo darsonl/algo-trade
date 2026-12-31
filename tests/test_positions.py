@@ -406,3 +406,12 @@ async def test_positions_command_empty(mock_queries):
         await bot._positions_command(mock_interaction)
 
     mock_interaction.response.send_message.assert_called_once_with("No open positions.")
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (12.5, 12.5), (None, None), (float("nan"), None), (0.0, None)])
+@patch("screener.positions.yf")
+def test_fetch_last_price_returns_nothing_it_cannot_use(mock_yf, raw, expected):
+    from screener.positions import fetch_last_price
+    mock_yf.Ticker.return_value.fast_info.last_price = raw
+    assert fetch_last_price("AAPL") == expected
