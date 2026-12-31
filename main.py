@@ -44,6 +44,8 @@ from screener.exit_signals import check_exit_signals
 from database.order_accounting import DEFINITIVELY_UNFILLED_STATUSES, OPEN_ORDER_STATUSES
 from risk.resolution import alert_stuck_orders
 from risk.scan_lock import scan_lock
+from risk.sell_alerts import post_sell_alert
+from risk.stop_check import run_stop_check
 from schwab_client.auth import schwab_login_warning
 from schwab_client.order_payload import extract_fills, map_broker_status
 from schwab_client.orders import fetch_order, get_positions
@@ -838,6 +840,27 @@ def _rsi_alert_skip_reason(config: Config, pos) -> str | None:
     return None
 
 
+async def _check_stops(bot: TradingBot, config: Config) -> set[str]:
+    """Run the trailing-stop check. Returns the stocks that split. Never raises."""
+    if not config.stop_alerts_enabled:
+        return set()
+    try:
+        # Here as well as before the buy scan: a post past its 24 hours must not
+        # block an alert. That later call stays, or one expiring during the
+        # research marks would block its stock for the frozen buy scan.
+        queries.expire_stale_recommendations(config.db_path)
+        return await run_stop_check(bot, config)
+    except Exception as exc:
+        logger.exception("Stop check failed; continuing the scan")
+        try:
+            await bot.send_ops_alert(
+                f"The stop check failed ({type(exc).__name__}), so no stop was checked "
+                "in this scan. The next stock scan will try again.")
+        except Exception:
+            logger.exception("Could not report the failed stop check")
+        return set()
+
+
 async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
     """Run the full screening pipeline and post qualifying tickers to Discord."""
     logger.info("Starting scan...")
@@ -854,6 +877,8 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
     except Exception:
         # Reporting and housekeeping must never abort the scan they run inside.
         logger.exception("Terminal-order sweep failed; continuing the scan")
+    # After the sweep, whose results it needs, and before the slow buy scan.
+    split_tickers = await _check_stops(bot, config)
     # Research marks. Same contract as the sweep: never fatal to the scan.
     try:
         await outcomes.mark_due_outcomes(config)
@@ -1208,7 +1233,8 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
             continue
 
         try:
-            skip_reason = _rsi_alert_skip_reason(config, pos)
+            skip_reason = ("the stock split" if ticker in split_tickers
+                           else _rsi_alert_skip_reason(config, pos))
             if skip_reason:
                 logger.info("RSI/MACD check skipped for %s: %s", ticker, skip_reason)
                 continue
@@ -1275,9 +1301,9 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
             if alert.replaced_message_id:
                 await bot.retire_sell_message(alert.replaced_message_id)
 
-            message_id = None
-            try:
-                message_id = await bot.send_sell_recommendation(
+            outcome = await post_sell_alert(
+                bot, config.db_path, rec_id=rec_id, ticker=ticker,
+                send=lambda: bot.send_sell_recommendation(
                     rec_id=rec_id,
                     ticker=ticker,
                     reasoning=analysis["reasoning"],
@@ -1288,27 +1314,9 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
                     rsi=tech_data["rsi"],
                     confidence=analysis.get("confidence"),
                     sell_reason="rsi_macd",
-                )
-                queries.set_discord_message_id(config.db_path, rec_id, message_id)
-            except Exception as exc:
-                # Nobody can answer an alert nobody saw. Expire it, or it would
-                # block the stock until tomorrow. Expire BEFORE removing any
-                # buttons: that waits on Discord, and a click could land then.
-                logger.error("Could not post the sell alert for %s: %s", ticker, exc)
-                try:
-                    if not queries.claim_recommendation(config.db_path, rec_id, "expired"):
-                        logger.info("The sell alert for %s was already answered", ticker)
-                        continue
-                except sqlite3.Error as db_exc:
-                    # Still pending with no message id, which the next scan replaces.
-                    logger.error("Could not expire the sell alert for %s: %s", ticker, db_exc)
-                if message_id:
-                    # Posted, but its id was not saved, so it will be posted again.
-                    await bot.retire_sell_message(message_id)
-                await bot.send_ops_alert(
-                    f"The sell alert for {ticker} could not be posted ({type(exc).__name__}). "
-                    "The next stock scan will try again."
-                )
+                ),
+            )
+            if outcome != "posted":
                 continue
             logger.info("Sell recommendation posted for %s", ticker)
 

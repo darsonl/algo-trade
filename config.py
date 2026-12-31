@@ -141,6 +141,9 @@ class Config:
     min_earnings_growth: float = _env_float("MIN_EARNINGS_GROWTH", "0.05")
     max_rsi: float = _env_float("MAX_RSI", "70.0")
     sell_rsi_threshold: float = _env_float("SELL_RSI_THRESHOLD", "70.0")
+    # Sell alerts for falling stocks. A percentage: 20.0, not 0.20.
+    stop_alerts_enabled: bool = _env_bool("STOP_ALERTS_ENABLED", "false")
+    trailing_stop_pct: float = _env_float("TRAILING_STOP_PCT", "20.0")
     # One limit PER TIER, because the free tier meters per MODEL and the models
     # on this chain differ by 25x: gemini-3.1-flash-lite is 500 RPD, while every
     # gemini-*-flash is 20. A single shared limit had to be set to the smaller
@@ -268,11 +271,19 @@ class Config:
                 "ANALYST_REQUEST_TIMEOUT_S must be a positive number of seconds, "
                 f"got {self.analyst_request_timeout_s!r}")
 
+    def _validate_trailing_stop(self):
+        # Checked even while alerts are off, so switching them on cannot fail.
+        if not 0 < self.trailing_stop_pct < 100:
+            raise ValueError(
+                "TRAILING_STOP_PCT must be above 0 and below 100, "
+                f"got {self.trailing_stop_pct!r}")
+
     def validate(self):
         """Call this at startup (in main.py) to fail fast if credentials are missing."""
         self._validate_execution_mode()
         self._validate_renamed_thresholds()
         self._validate_analyst_timeout()
+        self._validate_trailing_stop()
         if not self.schwab_app_key:
             raise ValueError("SCHWAB_APP_KEY is required in .env")
         if not self.schwab_app_secret:

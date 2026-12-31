@@ -25,7 +25,7 @@ from risk.preflight import (
     check_authorization,
     evaluate_trade,
 )
-from discord_bot.embeds import build_recommendation_embed, build_positions_embed, build_sell_embed, build_etf_recommendation_embed, build_stats_embed, build_history_embed, build_market_trend_embed
+from discord_bot.embeds import build_recommendation_embed, build_positions_embed, build_sell_embed, build_stop_embed, build_etf_recommendation_embed, build_stats_embed, build_history_embed, build_market_trend_embed
 from schwab_client.orders import (
     build_limit_buy,
     build_marketable_sell,
@@ -1077,6 +1077,18 @@ class TradingBot(discord.Client):
         embed = build_sell_embed(ticker, reasoning, entry_price, current_price, pnl_pct, shares, rsi, confidence=confidence)
         view = SellApproveRejectView(rec_id, ticker, shares, current_price, self.config,
                                      sell_reason=sell_reason)
+        msg = await _send_message(channel, embed, view)
+        return str(msg.id)
+
+    async def send_stop_alert(
+        self, *, rec_id: int, ticker: str, result, current_price: float | None,
+        entry_price: float, shares: int,
+    ) -> str:
+        """Post a trailing-stop alert with Approve/Reject buttons and return the message id."""
+        channel = await self._resolve_channel()
+        embed = build_stop_embed(ticker, result, current_price, entry_price, shares)
+        view = SellApproveRejectView(rec_id, ticker, shares, current_price or result.last_close,
+                                     self.config, sell_reason="stop")
         msg = await _send_message(channel, embed, view)
         return str(msg.id)
 

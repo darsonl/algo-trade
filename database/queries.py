@@ -660,6 +660,12 @@ def _expire_pending_sell_tx(conn, ticker: str, sell_reason: str | None = None):
     return row
 
 
+def position_changed(position, judged) -> bool:
+    """Has anything a sell decision rests on changed since `judged` was read?"""
+    return any(position[c] != judged[c] for c in
+               ("shares", "avg_cost_usd", "entry_date", "basis_date", "asset_type"))
+
+
 def replace_sell_alert(
     db_path: str, *, ticker, sell_reason, price, reasoning, judged, confidence=None,
     instant: datetime | None = None,
@@ -683,8 +689,7 @@ def replace_sell_alert(
             return SellAlertResult(refused="no_position")
         if position[_SILENCE_FLAG[sell_reason]]:
             return SellAlertResult(refused="silenced")
-        if any(position[c] != judged[c]
-               for c in ("shares", "avg_cost_usd", "entry_date", "basis_date")):
+        if position_changed(position, judged):
             return SellAlertResult(refused="changed")
         # Again under the write lock: two overlapping processes can both have
         # passed the early check.
@@ -752,13 +757,26 @@ def reject_sell_alert(
         return True
 
 
-def clear_stop_silenced(db_path: str, ticker: str) -> None:
-    """Let the stop watch ticker again."""
-    with get_cursor(db_path) as conn:
-        conn.execute(
-            "UPDATE positions SET stop_silenced = 0 WHERE ticker = ? AND status = 'open'",
-            (ticker,),
-        )
+def end_stop_alert(
+    db_path: str, ticker: str, *, judged, end_silence: bool
+) -> tuple[bool, str | None]:
+    """Withdraw ticker's stop alert because its stop is not due.
+
+    `end_silence` also lets the stop watch it again. Returns (done, message id).
+    Not done, and nothing written, when the position is no longer the one that
+    was judged: against its corrected cost the stop may still be due, and ending
+    the silence would override the operator's Reject.
+    """
+    with immediate_transaction(db_path) as conn:
+        position = _open_position_row(conn, ticker)
+        if position is None or position_changed(position, judged):
+            return False, None
+        if end_silence:
+            conn.execute(
+                "UPDATE positions SET stop_silenced = 0 WHERE ticker = ? AND status = 'open'",
+                (ticker,),
+            )
+        return True, withdraw_sell_alert_tx(conn, ticker, "stop")
 
 
 def _sell_alert_posted_tx(conn, ticker, sell_reason, instant) -> bool:

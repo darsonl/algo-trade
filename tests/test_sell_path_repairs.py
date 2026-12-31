@@ -468,7 +468,8 @@ def test_active_recommendation_blocking_order_and_unsilencing(db_path):
 
     queries.create_position(db_path, "AAPL", 5, 100.0)
     _set_flags(db_path)
-    queries.clear_stop_silenced(db_path, "AAPL")
+    held = queries.get_open_positions(db_path)[0]
+    queries.end_stop_alert(db_path, "AAPL", judged=held, end_silence=True)
     p = _position(db_path)
     assert (p["stop_silenced"], p["sell_blocked"]) == (0, 1)
 

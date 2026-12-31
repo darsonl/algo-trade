@@ -308,3 +308,31 @@ from market_time import in_regular_session  # noqa: E402
 ])
 def test_in_regular_session(instant, expected):
     assert in_regular_session(instant) is expected
+
+
+# --- last_completed_session / sessions_between ---
+
+from market_time import last_completed_session, sessions_between  # noqa: E402
+
+
+@pytest.mark.parametrize("instant, expected", [
+    (datetime(2026, 8, 17, 13, 35, tzinfo=timezone.utc), date(2026, 8, 14)),   # Mon 09:35 ET
+    (datetime(2026, 8, 17, 19, 59, tzinfo=timezone.utc), date(2026, 8, 14)),   # Mon 15:59 ET
+    (datetime(2026, 8, 17, 20, 0, tzinfo=timezone.utc), date(2026, 8, 17)),    # at the close
+    (datetime(2026, 8, 18, 1, 0, tzinfo=timezone.utc), date(2026, 8, 17)),     # Mon 21:00 ET
+    (datetime(2026, 8, 16, 15, 0, tzinfo=timezone.utc), date(2026, 8, 14)),    # Sunday
+    (datetime(2026, 4, 3, 21, 0, tzinfo=timezone.utc), date(2026, 4, 2)),      # Good Friday
+    (datetime(2026, 11, 27, 17, 59, tzinfo=timezone.utc), date(2026, 11, 25)), # half day, open
+    (datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc), date(2026, 11, 27)),  # half day, 13:00
+])
+def test_last_completed_session(instant, expected):
+    assert last_completed_session(instant) == expected
+
+
+def test_sessions_between_is_inclusive_and_skips_holidays():
+    assert sessions_between(date(2026, 11, 25), date(2026, 11, 30)) == [
+        date(2026, 11, 25), date(2026, 11, 27), date(2026, 11, 30)]
+
+
+def test_sessions_between_is_empty_when_reversed():
+    assert sessions_between(date(2026, 8, 18), date(2026, 8, 17)) == []

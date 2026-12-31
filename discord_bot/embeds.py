@@ -143,6 +143,42 @@ def build_sell_embed(
     return embed
 
 
+def build_stop_embed(
+    ticker: str,
+    result,
+    current_price: float | None,
+    entry_price: float,
+    shares: int,
+) -> discord.Embed:
+    """Build the trailing-stop alert. `result` is a due `StopResult`.
+
+    The title does not say "loss": a stop can also sell at a gain.
+    """
+    price = current_price or result.last_close
+    gain = (price - entry_price) * shares
+    embed = discord.Embed(
+        title=f"{ticker} — Trailing stop reached",
+        description=result.reason,
+        color=discord.Color.red(),
+    )
+    fields = (
+        ("Last close", f"${result.last_close:.2f} ({result.last_date})"),
+        ("Highest close", f"${result.highest_close:.2f} ({result.highest_date})"),
+        ("Stop price", f"${result.stop_price:.2f}"),
+        ("Current price",
+         f"${current_price:.2f}" if current_price else "Could not be read"),
+        ("Purchase price", f"${entry_price:.2f}"),
+        ("Gain or loss" if current_price else "Gain or loss at last close",
+         f"{(price - entry_price) / entry_price:+.1%} ({'-' if gain < 0 else '+'}${abs(gain):,.2f})"),
+        ("Shares to sell", f"{shares}"),
+    )
+    for name, value in fields:
+        embed.add_field(name=name, value=value, inline=True)
+    embed.set_footer(text="The buttons work only while the bot is running. "
+                          "This alert expires after 24 hours.")
+    return embed
+
+
 def build_positions_embed(summaries: list[dict]) -> discord.Embed:
     """Build a Discord embed showing open positions with P&L.
 

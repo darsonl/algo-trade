@@ -264,3 +264,37 @@ def test_build_history_embed_ticker_and_prices():
     assert "AAPL" in embed.description
     assert "150.25" in embed.description
     assert "165.50" in embed.description
+
+
+# ---------------------------------------------------------------------------
+# build_stop_embed
+# ---------------------------------------------------------------------------
+
+def _stop_embed(current_price):
+    from datetime import date
+
+    from discord_bot.embeds import build_stop_embed
+    from risk.trailing_stop import StopResult
+
+    result = StopResult(
+        state="due", reason="It fell.", judged=True, highest_close=100.0,
+        highest_date=date(2026, 12, 30), stop_price=80.0, last_close=79.0,
+        last_date=date(2027, 1, 8))
+    return build_stop_embed("AAPL", result, current_price, 50.0, 7)
+
+
+def test_stop_embed_shows_what_the_operator_needs():
+    embed = _stop_embed(75.0)
+    assert embed.title == "AAPL — Trailing stop reached"
+    assert embed.description == "It fell."
+    assert {f.name: f.value for f in embed.fields} == {
+        "Last close": "$79.00 (2027-01-08)", "Highest close": "$100.00 (2026-12-30)",
+        "Stop price": "$80.00", "Current price": "$75.00", "Purchase price": "$50.00",
+        "Gain or loss": "+50.0% (+$175.00)", "Shares to sell": "7"}
+    assert "while the bot is running" in embed.footer.text and "24 hours" in embed.footer.text
+
+
+def test_stop_embed_says_when_the_current_price_is_missing():
+    fields = {f.name: f.value for f in _stop_embed(None).fields}
+    assert fields["Current price"] == "Could not be read"
+    assert fields["Gain or loss at last close"] == "+58.0% (+$203.00)"

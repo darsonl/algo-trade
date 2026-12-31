@@ -20,6 +20,8 @@ Once a day (09:00 local by default), the bot:
 
 Then it does a **sell pass** over everything you already own: if RSI is above threshold **and** MACD has turned bearish, it asks the analyst whether to exit and posts a red SELL embed with its own approve/reject. Each stock gets at most one such alert per session. An alert you don't answer is replaced at the next session if the rule still holds, and rejecting one needs the same permission as approving it.
 
+Optionally, it also watches for **falling** stocks with a **20% trailing stop** (`STOP_ALERTS_ENABLED=true`, off by default). At each stock scan, before looking for buys, it compares every stock you hold with its highest close since you bought it. If the last close is 20% or more below that, it posts a sell alert. It never sells without your approval. An unanswered alert is replaced at the next session, and rejecting one silences the stop for that stock until it closes back above the stop price. A summary names every stock that is due, has split, or could not be checked. After a split, correct the position with `scripts/correct_position.py`. ETFs are not covered, and a price can fall well past 20% before you see the alert.
+
 You tap a button. Only then does an order go to Schwab — and only if `DRY_RUN=false`.
 
 ## What you actually see
@@ -131,7 +133,7 @@ MAX_POSITION_SIZE_USD=500   # ceiling per trade
 MAX_PORTFOLIO_USD=20000     # total exposure ceiling; Approve is blocked above it
 ```
 
-Screener thresholds (`MIN_DIVIDEND_YIELD`, `MAX_FORWARD_PE`, `MIN_EARNINGS_GROWTH`, `MAX_RSI`, `SELL_RSI_THRESHOLD`) are all tunable without touching code.
+Screener thresholds (`MIN_DIVIDEND_YIELD`, `MAX_FORWARD_PE`, `MIN_EARNINGS_GROWTH`, `MAX_RSI`, `SELL_RSI_THRESHOLD`, `TRAILING_STOP_PCT`) are all tunable without touching code.
 
 Set `SCAN_TIMEZONE=America/New_York` if you want the schedule pinned to market hours across DST rather than to your machine's clock.
 
@@ -146,6 +148,7 @@ screener/
   fundamentals.py           yfinance fundamentals + threshold filter
   technicals.py             RSI (Wilder's), MA50, volume filter
   exit_signals.py           two-gate sell: RSI high AND MACD bearish
+  daily_prices.py           closes and splits since purchase, for the trailing stop
   macro.py                  SPY trend, VIX level, 52-week position for prompts
   positions.py              live price + P&L per open position
 
