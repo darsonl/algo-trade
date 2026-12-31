@@ -10,8 +10,12 @@ places real trades against a ceiling that has already been consumed.
 """
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+
+from database.order_accounting import DEFINITIVELY_UNFILLED_STATUSES
 
 
 # Statuses that mean an order is DONE and no longer holds capital. This is an
@@ -54,9 +58,13 @@ _BROKER_STATUS_TO_ORDER_STATUS = {
     "REJECTED": "rejected",
 }
 
-# Statuses where the order we asked about is gone and a DIFFERENT order carries
-# on in its place. Neither is terminal; both mean "look somewhere else".
-_REPLACEMENT_STATUSES = frozenset({"REPLACED", "PENDING_REPLACE"})
+# The order we asked about is gone and a DIFFERENT order carries on in its
+# place. PENDING_REPLACE is not here: until the replacement happens the old
+# order can still fill, and closing it early would lose those shares.
+_REPLACEMENT_STATUSES = frozenset({"REPLACED"})
+
+# How far the executions may differ from the filled quantity, in shares.
+_FILL_QUANTITY_TOLERANCE = 1e-6
 
 
 @dataclass(frozen=True)
@@ -112,6 +120,38 @@ def _symbol(payload: dict) -> str | None:
     return None
 
 
+def names_another_order(payload: dict, ticker: str, side: str) -> str | None:
+    """Why this payload cannot be the order we hold for ticker, or None.
+
+    An id typed into `/resolve adopt` may belong to some other order, and its
+    fills would now change this stock's position. A payload that names no
+    symbol or side is not contradicted. Punctuation is ignored, because a share
+    class is written BRK-B, BRK.B or BRK/B depending on who is asked.
+    """
+    def _plain(symbol) -> str:
+        return re.sub(r"[^A-Z0-9]", "", str(symbol).upper())
+
+    symbol, payload_side = _symbol(payload), _side(payload)
+    if symbol and _plain(symbol) != _plain(ticker):
+        return f"Schwab says it is for {symbol}, not {ticker}"
+    if payload_side and payload_side != side:
+        return f"Schwab says it is a {payload_side}, not a {side}"
+    return None
+
+
+def _execution_legs(payload: dict) -> list[dict]:
+    """Every execution reported for this order, in the order given."""
+    activities = payload.get("orderActivityCollection")
+    if not isinstance(activities, list):
+        return []
+    legs = []
+    for activity in activities:
+        found = activity.get("executionLegs") if isinstance(activity, dict) else None
+        if isinstance(found, list):
+            legs += [leg for leg in found if isinstance(leg, dict)]
+    return legs
+
+
 def extract_fills(payload: dict) -> tuple[float, float]:
     """Return (filled_shares, filled_notional) from an order payload.
 
@@ -123,20 +163,57 @@ def extract_fills(payload: dict) -> tuple[float, float]:
     """
     filled_shares = float(payload.get("filledQuantity") or 0.0)
 
-    notional = 0.0
-    activities = payload.get("orderActivityCollection")
-    if isinstance(activities, list):
-        for activity in activities:
-            if not isinstance(activity, dict):
-                continue
-            legs = activity.get("executionLegs")
-            if not isinstance(legs, list):
-                continue
-            for leg in legs:
-                if isinstance(leg, dict):
-                    notional += float(leg.get("quantity") or 0.0) * float(leg.get("price") or 0.0)
-
+    notional = sum(
+        (float(leg.get("quantity") or 0.0) * float(leg.get("price") or 0.0)
+         for leg in _execution_legs(payload)),
+        0.0,
+    )
     return filled_shares, notional
+
+
+def untrustworthy_fill(status: str, payload: dict) -> str | None:
+    """Why this payload's fills must not be recorded, or None if they may be.
+
+    `status` is OUR word for the order (`filled`, `cancelled`, `rejected`).
+
+    Recording a fill releases the order's reserved capital and changes a
+    position, so an incomplete answer must not pass for a small one: a missing
+    quantity reads as zero, and a missing execution as a wrong average price.
+
+    A definitively refused order needs no quantity: the broker turned it down
+    outright, so the zero is real.
+    """
+    shares, notional = extract_fills(payload)
+    if status in DEFINITIVELY_UNFILLED_STATUSES and shares == 0:
+        return None
+    if payload.get("filledQuantity") in (None, ""):
+        return "the payload reports no filledQuantity"
+    if not math.isfinite(shares) or shares < 0:
+        return f"the filled quantity is {shares}"
+    if status == "filled" and shares == 0:
+        return "it is reported as filled, with a filled quantity of zero"
+
+    legs = _execution_legs(payload)
+    if shares > 0 and not notional > 0:
+        return f"{shares:g} shares reported with no execution prices to value them"
+    if any(not 0 < float(leg.get("price") or 0.0) < math.inf for leg in legs):
+        return "an execution has no usable price"
+    executed = sum(float(leg.get("quantity") or 0.0) for leg in legs)
+    # Written as "not within", so that a NaN is refused rather than accepted.
+    if not abs(executed - shares) <= _FILL_QUANTITY_TOLERANCE:
+        return f"the executions add up to {executed:g} shares, not the {shares:g} filled"
+    return None
+
+
+def extract_fill_time(payload: dict) -> datetime | None:
+    """When the order first filled, in UTC, or None if the payload cannot say."""
+    times = []
+    for leg in _execution_legs(payload):
+        when = _as_datetime(leg.get("time"))
+        if when is not None:
+            times.append(when.replace(tzinfo=timezone.utc) if when.tzinfo is None
+                         else when.astimezone(timezone.utc))
+    return min(times, default=None)
 
 
 def extract_replacement(payload: dict) -> tuple[Replacement | None, str | None]:

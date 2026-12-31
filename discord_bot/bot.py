@@ -411,10 +411,6 @@ class ApproveRejectView(discord.ui.View):
                 return
 
             outcome = await self._submit(decision, order_id)
-            if outcome.status == "submitted":
-                await asyncio.to_thread(
-                    self._record_position, decision, outcome.broker_order_id
-                )
 
         await self._report(interaction, decision, outcome)
         # A refused order reopened the recommendation and told the operator to
@@ -480,32 +476,14 @@ class ApproveRejectView(discord.ui.View):
             else:
                 queries.mark_order_submit_unknown(conn, order_id, outcome.message)
 
-    def _record_position(self, decision, order_id: str) -> None:
-        """Record a LIVE trade and position. A dry run uses `settle_simulated`.
-
-        The ledger owns the CEILINGS; it does not yet own positions. The sell
-        pass, /positions, /stats and the duplicate-recommendation check all
-        still read the positions table, so removing this would silently strand
-        every one of them. RISK-05 still applies — a GTC limit is recorded here
-        on acknowledgement, not on fill, and `run_reconciliation` reports the
-        drift rather than papering over it.
-        """
-        queries.create_trade(
-            db_path=self.config.db_path, recommendation_id=self.rec_id,
-            ticker=self.ticker, shares=decision.shares, price=self.price,
-            order_id=order_id, limit_price=decision.limit_price, order_type="limit",
-        )
-        queries.upsert_position(
-            self.config.db_path, self.ticker, decision.shares, self.price
-        )
-
     async def _report(self, interaction, decision, outcome) -> None:
         elapsed = f" (scan at {self.scan_time})" if self.scan_time else ""
         if outcome.status == "submitted":
             await interaction.followup.send(
                 f"Approved: buying {decision.shares:g} share(s) of {self.ticker} at a "
                 f"${decision.limit_price:.2f} limit, GTC{elapsed}. "
-                f"Order {outcome.broker_order_id}."
+                f"Order {outcome.broker_order_id}. The position appears at the first "
+                "scan after the order fills."
             )
         elif outcome.status == "submit_failed":
             await interaction.followup.send(
@@ -676,8 +654,6 @@ class SellApproveRejectView(discord.ui.View):
                 return
 
             outcome = await self._submit(decision, order_id, quote)
-            if outcome.status == "submitted":
-                await asyncio.to_thread(self._settle_position, outcome.broker_order_id)
 
         await self._report(interaction, outcome)
         if outcome.status != "submit_failed":  # see ApproveRejectView.approve
@@ -730,31 +706,12 @@ class SellApproveRejectView(discord.ui.View):
             else:
                 queries.mark_order_submit_unknown(conn, order_id, outcome.message)
 
-    def _settle_position(self, order_id: str) -> None:
-        """Record the closing trade and close the position, for a LIVE sell.
-
-        Only ever called for a SUBMITTED sell. An ambiguous
-        outcome must leave the position open: we do not know that it sold, and
-        closing it would hide a holding the account may still have.
-        """
-        cost_basis = None
-        for pos in queries.get_open_positions(self.config.db_path):
-            if pos["ticker"] == self.ticker:
-                cost_basis = pos["avg_cost_usd"]
-                break
-
-        queries.create_trade(
-            db_path=self.config.db_path, recommendation_id=self.rec_id,
-            ticker=self.ticker, shares=self.shares, price=self.current_price,
-            order_id=order_id, side="sell", cost_basis=cost_basis,
-        )
-        queries.close_position(self.config.db_path, self.ticker)
-
     async def _report(self, interaction, outcome) -> None:
         if outcome.status == "submitted":
             await interaction.followup.send(
                 f"Approved: selling {self.shares} share(s) of {self.ticker} at "
-                f"${self.current_price:.2f}. Order {outcome.broker_order_id}."
+                f"${self.current_price:.2f}. Order {outcome.broker_order_id}. The "
+                "position closes at the first scan after the sale is confirmed."
             )
         elif outcome.status == "submit_failed":
             await interaction.followup.send(f"**{self.ticker} not sold.** {outcome.message}")
@@ -987,7 +944,9 @@ class TradingBot(discord.Client):
     async def _stats_command(self, interaction: discord.Interaction):
         """Handle /stats slash command: show win rate and P&L stats for closed trades."""
         from database.queries import get_trade_stats
-        stats = await asyncio.to_thread(get_trade_stats, self.config.db_path)
+        stats = await asyncio.to_thread(
+            get_trade_stats, self.config.db_path, live_only=not self.config.dry_run
+        )
         if stats is None:
             await interaction.response.send_message(
                 "No closed trades yet — nothing to analyze."
@@ -999,7 +958,9 @@ class TradingBot(discord.Client):
     async def _history_command(self, interaction: discord.Interaction):
         """Handle /history slash command: show last 20 closed trades as a code-block table."""
         from database.queries import get_closed_trades
-        trades = await asyncio.to_thread(get_closed_trades, self.config.db_path)
+        trades = await asyncio.to_thread(
+            get_closed_trades, self.config.db_path, live_only=not self.config.dry_run
+        )
         if not trades:
             await interaction.response.send_message("No closed trades yet.")
             return

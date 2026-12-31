@@ -248,7 +248,7 @@ async def test_a_replaced_order_follows_the_chain_and_does_not_complete(db_path)
     import main
     rec_id = _approved_rec(db_path)
     payload = {
-        "orderId": "B1", "status": "REPLACED",
+        "orderId": "B1", "status": "REPLACED", "filledQuantity": 0,
         "orderLegCollection": [
             {"instruction": "BUY",
              "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}, "quantity": 10},

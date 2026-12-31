@@ -25,7 +25,8 @@ import pytest
 
 from config import Config
 from database.models import initialize_db
-from database.queries import create_position, create_recommendation
+from database.queries import create_recommendation
+from tests.ledger_helpers import create_position
 from discord_bot.bot import ApproveRejectView, SellApproveRejectView
 from risk import kill_switch
 from risk.kill_switch import TradingHalted

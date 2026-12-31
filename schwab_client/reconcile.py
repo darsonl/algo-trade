@@ -1,8 +1,9 @@
 """Position reconciliation — compare DB open positions against Schwab account positions.
 
-Closes RISK-05: positions are recorded in the DB on broker acknowledgement (not
-fill), and a DB write can fail after a live order succeeds. Both leave the DB
-and the broker disagreeing about what is actually held. These helpers detect
+Closes RISK-05: a position is recorded at the first scan after its order fills,
+fills that cannot be trusted are never recorded, and shares can be traded by
+hand in the Schwab app. Each leaves the DB and the broker disagreeing about what
+is actually held. These helpers detect
 that drift; they are pure functions and never mutate anything — reporting and
 manual correction are deliberate (human-in-the-loop, same as trade approval).
 """

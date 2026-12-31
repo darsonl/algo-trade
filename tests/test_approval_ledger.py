@@ -365,7 +365,7 @@ async def _record_gate(sink):
     sink.append(approval_gate())
 
 
-# --- the ledger owns ceilings; positions are still recorded ---
+# --- an approval alone changes no position ---
 
 def _positions(db_path):
     with sqlite3.connect(db_path) as conn:
@@ -380,15 +380,17 @@ def _trades(db_path):
 
 
 @pytest.mark.asyncio
-async def test_a_submitted_buy_still_records_the_position():
-    """The sell pass, /positions, /stats and the duplicate check all read the
-    positions table. The ledger owns the ceilings, not the position book."""
+async def test_a_submitted_buy_records_nothing_until_it_fills():
+    """Accepted is not filled. The order sweep records what was bought."""
     config = _config()
     rec_id = _recommendation(config)
-    await _approve(_view(config, rec_id), _interaction())
+    interaction = _interaction()
+    await _approve(_view(config, rec_id), interaction)
 
-    assert [p["ticker"] for p in _positions(config.db_path)] == ["AAPL"]
-    assert _trades(config.db_path)[0]["order_id"] == "BRK-77"
+    assert _positions(config.db_path) == []
+    assert _trades(config.db_path) == []
+    assert _orders(config.db_path)[0]["status"] == "submitted"
+    assert "after the order fills" in interaction.followup.send.call_args[0][0]
 
 
 @pytest.mark.asyncio

@@ -29,7 +29,7 @@ from config import Config
 from keep_awake import hold_system_awake
 from project_size import daily_size_report, mark_reported
 from process_watchdog import handle_overdue, start_watchdog, watchdog_deadline
-from database.models import get_cursor, initialize_db
+from database.models import get_cursor, immediate_transaction, initialize_db
 from risk import kill_switch
 from database import queries
 from research import analyst_rule, outcomes, shadow_log
@@ -41,13 +41,19 @@ from analyst.claude_analyst import analyze_ticker, stock_prompt_version, create_
 from analyst.model_breaker import ModelBreaker
 from screener.macro import fetch_macro_context
 from screener.exit_signals import check_exit_signals
-from database.order_accounting import DEFINITIVELY_UNFILLED_STATUSES, OPEN_ORDER_STATUSES
+from database.order_accounting import OPEN_ORDER_STATUSES
 from risk.resolution import alert_stuck_orders
 from risk.scan_lock import scan_lock
 from risk.sell_alerts import post_sell_alert
 from risk.stop_check import run_stop_check
 from schwab_client.auth import schwab_login_warning
-from schwab_client.order_payload import extract_fills, map_broker_status
+from schwab_client.order_payload import (
+    extract_fill_time,
+    extract_fills,
+    map_broker_status,
+    names_another_order,
+    untrustworthy_fill,
+)
 from schwab_client.orders import fetch_order, get_positions
 from schwab_client.reconcile import diff_positions, format_reconciliation_report
 from discord_bot.bot import TradingBot
@@ -279,60 +285,90 @@ def all_providers_exhausted(config: Config) -> bool:
 # Position reconciliation (RISK-05)
 # ---------------------------------------------------------------------------
 
-def _untrustworthy_fill(status: str, payload: dict, shares: float, notional: float) -> str | None:
-    """Why this payload's fills must not be booked, or None if they may be.
-
-    Three cases, and only the third is safe to trust blindly:
-
-    * a terminal status with no `filledQuantity` at all -- it says the order is
-      done but not how much of it happened;
-    * a quantity with no execution prices to value it at -- `extract_fills`
-      reports (n, 0.0) here deliberately and says the caller must decide, and
-      booking $0 for ten real shares releases the whole reservation;
-    * a definitively refused order (rejected / submit_failed), where the broker
-      turned it down outright, so no capital moved and the zero is real.
-    """
-    if status in DEFINITIVELY_UNFILLED_STATUSES:
-        return None
-    if "filledQuantity" not in payload:
-        return "the payload reports no filledQuantity"
-    if shares > 0 and notional <= 0:
-        return f"{shares:g} shares reported with no execution prices to value them"
-    return None
+def _unfollowed_replacement_alert(order: dict, reason: str) -> str:
+    return (
+        f"Order #{order['id']} ({order['side']} {order['ticker']}, Schwab id "
+        f"{order['broker_order_id']}) was replaced, but the new order could not be "
+        f"identified: {reason}. Nothing was recorded, and {order['ticker']} is blocked.\n"
+        "Find the new order in Schwab and give its id to `/resolve` with `adopt`. If "
+        "there is none, use `confirmed_absent` once nothing is left working. After "
+        "that, use scripts/correct_position.py for any shares the old order bought or sold."
+    )
 
 
-def _apply_broker_status(config: Config, order: dict, payload: dict) -> int | None:
-    """Write one order's broker verdict to the ledger. Returns a rec_id to retire.
+def _untrusted_fills_alert(order: dict, reason: str) -> str:
+    return (
+        f"Order #{order['id']} ({order['side']} {order['ticker']}, Schwab id "
+        f"{order['broker_order_id']}) is finished, but what it filled could not be "
+        f"trusted: {reason}. No trade or position was recorded, and its full amount "
+        "stays counted against the daily limit. Check the order in Schwab and use "
+        "scripts/correct_position.py if shares were bought or sold."
+    )
 
-    Split out of the sweep so the DB work is one short-lived connection per
-    order and `complete_recommendation` -- which opens its own -- is never
-    called while this one holds the write lock.
+
+def _apply_broker_status(config: Config, order: dict, payload: dict) -> bool:
+    """Write one order's broker verdict. True if it completed a recommendation.
+
+    One transaction for everything the verdict changes: the order, the trade,
+    the position, the recommendation and any alert. A finished order is never
+    read again, so whatever is not saved with it is lost. The write lock comes
+    before the reads, so an overlapping bot or the correction script cannot act
+    on the same old values.
     """
     order_id = order["id"]
     update = map_broker_status(payload)
 
-    with get_cursor(config.db_path) as conn:
+    with immediate_transaction(config.db_path) as conn:
+        current = queries.get_order(conn, order_id)
+        if (current["status"] not in OPEN_ORDER_STATUSES
+                or current["broker_order_id"] != order["broker_order_id"]):
+            return False  # settled or resolved while the broker was being asked
+
+        def _settle() -> None:
+            message = queries.settle_finished_order(
+                conn, order_id, extract_fill_time(payload))
+            if message:
+                queries.enqueue_ops_alert(conn, message)
+
+        wrong = names_another_order(payload, order["ticker"], order["side"])
+        if wrong:
+            queries.mark_order_submit_unknown(conn, order_id, wrong)
+            queries.enqueue_ops_alert(conn, (
+                f"Order #{order_id} holds Schwab id {order['broker_order_id']}, but "
+                f"{wrong}. Nothing was recorded, and {order['ticker']} is blocked. "
+                "Use `/resolve` to give it the right id."
+            ))
+            return False
+
         if update.successor_id is not None:
             # Follow the pointer the broker gave us. adopt_replacement closes
             # the predecessor at its ACTUAL fills and inserts the successor with
             # its OWN quantity and limit, so a 5@$100 replaced by 10@$150 stops
             # reserving $500 against $1,500 of live exposure.
             queries.adopt_replacement(conn, order_id, payload)
-            return None
+            old = queries.get_order(conn, order_id)
+            if old["status"] == "submit_unknown":
+                queries.enqueue_ops_alert(
+                    conn, _unfollowed_replacement_alert(order, old["failure_reason"]))
+            elif old["fills_observed"]:
+                _settle()
+            else:
+                queries.enqueue_ops_alert(
+                    conn, _untrusted_fills_alert(order, old["failure_reason"]))
+            return False
 
         if update.status == "submit_unknown":
             queries.mark_order_submit_unknown(conn, order_id, update.reason or "")
-            return None
+            queries.enqueue_ops_alert(
+                conn, _unfollowed_replacement_alert(order, update.reason))
+            return False
 
         if not update.terminal:
-            return None
+            return False
 
-        # `fills_observed` gates the release of capital, so the fills must be
-        # recorded in the same breath as the terminal status. A terminal row
-        # with an unverified zero fill releases the whole budget (finding 6) --
-        # which is why the flag is only flipped for fills we can actually trust.
-        filled_shares, filled_notional = extract_fills(payload)
-        unusable = _untrustworthy_fill(update.status, payload, filled_shares, filled_notional)
+        # `fills_observed` gates the release of capital, so the flag is only
+        # flipped for fills we can actually trust (finding 6).
+        unusable = untrustworthy_fill(update.status, payload)
         if unusable:
             logger.warning(
                 "Sweep: order %s is %s but %s; keeping its full commitment",
@@ -341,20 +377,48 @@ def _apply_broker_status(config: Config, order: dict, payload: dict) -> int | No
             queries.mark_order_terminal_unobserved(
                 conn, order_id, update.status, f"terminal, fills unusable: {unusable}"
             )
+            queries.enqueue_ops_alert(conn, _untrusted_fills_alert(order, unusable))
         else:
+            filled_shares, filled_notional = extract_fills(payload)
             queries.observe_fills(
                 conn, order_id, filled_shares, filled_notional, update.status
             )
+            _settle()
 
-    return order["recommendation_id"]
+        # Schwab's word, not ours: the check refuses anything that is not one of
+        # its finished statuses.
+        return queries.complete_recommendation_tx(
+            conn, order["recommendation_id"], payload["status"])
+
+
+def _release_stranded_orders(config: Config) -> None:
+    """Make orders left unsent by a crash resolvable, and say which they are."""
+    with immediate_transaction(config.db_path) as conn:
+        stranded = [
+            queries.get_order(conn, order_id)
+            for order_id in queries.sweep_stale_pending_submits(conn)
+        ]
+        if stranded:
+            names = ", ".join(
+                f"#{o['id']} ({o['side']} {o['ticker']})" for o in stranded)
+            queries.enqueue_ops_alert(conn, (
+                f"The bot stopped before learning whether these orders were sent: {names}. "
+                "They may exist at Schwab, so those stocks are blocked. Use `/resolve`."
+            ))
+
+
+def _save_ops_alert(config: Config, message: str) -> None:
+    with immediate_transaction(config.db_path) as conn:
+        queries.enqueue_ops_alert(conn, message)
 
 
 async def sweep_terminal_recommendations(config: Config) -> int:
-    """Retire recommendations whose orders the broker says are done (§11).
+    """Record what every finished order did. Returns recommendations completed.
 
-    This is the release valve for the `approved`-covering partial unique index.
-    Without it the first buy of any ticker blocks that ticker forever: the claim
-    flips the row to `approved`, and nothing ever moves it off.
+    This is where a live trade and position are recorded, from the shares
+    Schwab says were filled. It is also the release valve for the
+    `approved`-covering partial unique index: without it the first buy of any
+    ticker blocks that ticker forever.
 
     Runs at the start of each scan. Every failure is per-order and non-fatal --
     a sweep that aborts on the first broker outage leaves every later ticker
@@ -366,10 +430,16 @@ async def sweep_terminal_recommendations(config: Config) -> int:
     if config.dry_run:
         return 0
 
+    try:
+        await asyncio.to_thread(_release_stranded_orders, config)
+    except Exception:
+        logger.exception("Sweep: could not check for orders stranded by a crash")
+
     with get_cursor(config.db_path) as conn:
         open_orders = queries.get_orders_by_status(conn, OPEN_ORDER_STATUSES)
 
     completed = 0
+    unsettled = []
     for order in open_orders:
         broker_order_id = order["broker_order_id"]
         if not broker_order_id:
@@ -384,30 +454,34 @@ async def sweep_terminal_recommendations(config: Config) -> int:
                 "Sweep: could not read broker order %s for %s (%s); leaving it open",
                 broker_order_id, order["ticker"], exc,
             )
+            unsettled.append(order)
             continue
 
         try:
-            rec_id = await asyncio.to_thread(_apply_broker_status, config, order, payload)
+            if await asyncio.to_thread(_apply_broker_status, config, order, payload):
+                completed += 1
+                logger.info(
+                    "Sweep: recommendation %s (%s) completed — broker says %s",
+                    order["recommendation_id"], order["ticker"], payload["status"],
+                )
         except Exception:
             logger.exception(
                 "Sweep: could not apply broker status for order %s", order["id"]
             )
-            continue
+            unsettled.append(order)
 
-        if rec_id is None:
-            continue
-
+    if unsettled:
+        names = ", ".join(
+            f"#{o['id']} ({o['side']} {o['ticker']}, Schwab id {o['broker_order_id']})"
+            for o in unsettled)
         try:
-            if await asyncio.to_thread(
-                queries.complete_recommendation, config.db_path, rec_id, payload["status"]
-            ):
-                completed += 1
-                logger.info(
-                    "Sweep: recommendation %s (%s) completed — broker says %s",
-                    rec_id, order["ticker"], payload["status"],
-                )
+            await asyncio.to_thread(_save_ops_alert, config, (
+                f"These orders could not be read or recorded: {names}. If one has "
+                "filled, its position is not up to date and a filled buy is not "
+                "being watched. The next scan tries again."
+            ))
         except Exception:
-            logger.exception("Sweep: could not complete recommendation %s", rec_id)
+            logger.exception("Sweep: could not save the alert about unsettled orders")
 
     return completed
 
@@ -877,6 +951,8 @@ async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
     except Exception:
         # Reporting and housekeeping must never abort the scan they run inside.
         logger.exception("Terminal-order sweep failed; continuing the scan")
+    # Again, so that what the sweep just saved is not held until the next scan.
+    await _drain_ops_outbox(bot)
     # After the sweep, whose results it needs, and before the slow buy scan.
     split_tickers = await _check_stops(bot, config)
     # Research marks. Same contract as the sweep: never fatal to the scan.
@@ -1369,6 +1445,7 @@ async def _run_scan_etf_locked(bot: TradingBot, config: Config) -> None:
     except Exception:
         # Reporting and housekeeping must never abort the scan they run inside.
         logger.exception("Terminal-order sweep failed; continuing the ETF scan")
+    await _drain_ops_outbox(bot)
     # Marked here too, for the same reason the sweep is: a maintenance step
     # wired into one scan path and not the other is exactly the bug that left
     # the ETF path never sweeping. Marking is idempotent and universe-agnostic,

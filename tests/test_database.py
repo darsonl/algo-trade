@@ -6,11 +6,11 @@ from database.queries import (
     create_recommendation,
     get_recommendation,
     update_recommendation_status,
-    create_trade,
     get_pending_recommendations,
     expire_stale_recommendations,
     ticker_recommended_today,
 )
+from tests.ledger_helpers import create_trade
 
 DB_PATH = "test_algo_trade.db"
 
@@ -61,27 +61,6 @@ def test_update_recommendation_status():
     update_recommendation_status(DB_PATH, rec_id, "approved")
     rec = get_recommendation(DB_PATH, rec_id)
     assert rec["status"] == "approved"
-
-
-def test_create_trade():
-    rec_id = create_recommendation(
-        db_path=DB_PATH,
-        ticker="VYM",
-        signal="BUY",
-        reasoning="High yield ETF.",
-        price=110.0,
-        dividend_yield=0.03,
-        pe_ratio=None,
-    )
-    trade_id = create_trade(
-        db_path=DB_PATH,
-        recommendation_id=rec_id,
-        ticker="VYM",
-        shares=4.0,
-        price=110.0,
-        order_id="schwab-order-123",
-    )
-    assert trade_id > 0
 
 
 def test_get_pending_recommendations():
@@ -409,40 +388,6 @@ def test_initialize_db_adds_cost_basis_column():
     conn.close()
     col_names = [row[1] for row in pragma_rows]
     assert "cost_basis" in col_names
-
-
-def test_create_trade_stores_cost_basis():
-    """create_trade with cost_basis=100.0 stores that value in the row."""
-    rec_id = create_recommendation(
-        db_path=DB_PATH, ticker="AAPL", signal="BUY",
-        reasoning="Test.", price=100.0, dividend_yield=None, pe_ratio=None,
-    )
-    trade_id = create_trade(
-        db_path=DB_PATH, recommendation_id=rec_id, ticker="AAPL",
-        shares=5, price=110.0, order_id=None, side="sell", cost_basis=100.0,
-    )
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    row = conn.execute("SELECT cost_basis FROM trades WHERE id = ?", (trade_id,)).fetchone()
-    conn.close()
-    assert row["cost_basis"] == pytest.approx(100.0)
-
-
-def test_create_trade_cost_basis_defaults_none():
-    """create_trade without cost_basis kwarg stores NULL in DB."""
-    rec_id = create_recommendation(
-        db_path=DB_PATH, ticker="MSFT", signal="BUY",
-        reasoning="Test.", price=200.0, dividend_yield=None, pe_ratio=None,
-    )
-    trade_id = create_trade(
-        db_path=DB_PATH, recommendation_id=rec_id, ticker="MSFT",
-        shares=2, price=210.0, order_id=None,
-    )
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    row = conn.execute("SELECT cost_basis FROM trades WHERE id = ?", (trade_id,)).fetchone()
-    conn.close()
-    assert row["cost_basis"] is None
 
 
 def test_get_trade_stats_no_qualifying_rows():

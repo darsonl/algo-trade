@@ -15,7 +15,8 @@ from database.queries import (
     ticker_recommended_today,
     increment_analyst_call_count,
     get_analyst_call_count_today,
-    create_position,
+    claim_recommendation_tx,
+    settle_simulated,
     get_open_positions,
 )
 
@@ -108,14 +109,11 @@ def test_quota_is_tracked_per_provider():
 # --- positions.entry_date ---
 
 def test_entry_date_uses_the_session_date():
-    create_position(DB_PATH, "AAPL", shares=10, avg_cost_usd=100.0, instant=SCAN_B)
+    rec_id = create_recommendation(DB_PATH, "AAPL", "BUY", "r", 100.0, None, None)
+    with get_cursor(DB_PATH) as conn:
+        assert claim_recommendation_tx(conn, rec_id, "approved", instant=SCAN_B)
+        settle_simulated(conn, rec_id, side="buy", ticker="AAPL", shares=10,
+                         price=100.0, limit_price=100.0, instant=SCAN_B)
     assert get_open_positions(DB_PATH)[0]["entry_date"] == "2026-08-14"
 
 
-def test_entry_date_default_is_not_left_to_sqlite():
-    """models.py's DEFAULT date('now') is UTC and disagreed with the localtime
-    writes in queries.py. Inserts must always supply the session date."""
-    create_position(DB_PATH, "AAPL", shares=10, avg_cost_usd=100.0)
-    entry = get_open_positions(DB_PATH)[0]["entry_date"]
-    from market_time import market_session_date
-    assert entry == market_session_date().isoformat()

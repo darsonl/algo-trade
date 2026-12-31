@@ -57,11 +57,25 @@ The interesting parts of this codebase are the constraints, not the features.
 
 **A bad parse is an outage.** The analyst falls through a chain: `primary → fallback → fallback2`. API failures trigger it (quota, rate limit, network) — but so do *parse* failures. A free-tier model that echoes the prompt template back at you is functionally identical to a 429, so it's handled identically.
 
-**Safety is the default, not a flag you remember.** `DRY_RUN=true` and `PAPER_TRADING=true` ship on. Real money requires opting in, twice. There's also a hard portfolio ceiling (`MAX_PORTFOLIO_USD`) that blocks the Approve button rather than warning about it.
+**Safety is the default, not a flag you remember.** `EXECUTION_MODE=dry_run` ships on, and only `live` sends an order. See [Before live mode](#before-live-mode). There's also a hard portfolio ceiling (`MAX_PORTFOLIO_USD`) that blocks the Approve button rather than warning about it.
 
-**Reconciliation reports; it never corrects.** Positions are recorded when Schwab *acknowledges* an order, not when it fills, so DB and broker can legitimately drift. `/reconcile` diffs them and posts an ops alert for a human. It has no code path that mutates positions to match the broker — guessing which side is right is exactly the kind of decision this system doesn't make on its own. When a stored position is wrong (a split, a sale you made in the Schwab app), fix it with `scripts/correct_position.py`, which shows the change first and writes it only with `--apply`.
+**Reconciliation reports; it never corrects.** A live position is recorded at the first scan after its order fills, using the shares and prices Schwab reports, so until then DB and broker can legitimately differ. If Schwab's reply is incomplete, nothing is recorded and an ops alert names the order. `/reconcile` diffs them and posts an ops alert for a human. It has no code path that mutates positions to match the broker — guessing which side is right is exactly the kind of decision this system doesn't make on its own. When a stored position is wrong (a split, a sale you made in the Schwab app), fix it with `scripts/correct_position.py`, which shows the change first and writes it only with `--apply`.
+
+**An edited or unclear order is never guessed at.** If you change an order in the Schwab app, the bot follows the new one. If it cannot tell what became of an order, it blocks that stock and asks you to settle it with `/resolve`.
 
 **Never block the event loop.** Discord's gateway heartbeat dies if you stall the loop, and yfinance is synchronous. Every yfinance call inside an async function is wrapped in `asyncio.to_thread`. Zero exceptions.
+
+## Before live mode
+
+`EXECUTION_MODE=live` places real orders. Do these first, in order:
+
+1. Buy and then sell one low-priced share by hand in the Schwab app.
+2. Run `scripts/check_fill_payload.py <order id>` on both orders. It sends and stores nothing. Check the shares, average price and fill time against the app, and that both say `Trusted: yes`. If the time is not found, the bot uses fallback dates.
+3. Close every simulated position with `scripts/correct_position.py close`, so that no pretend holding is mistaken for a real one.
+4. Check `/reconcile`, `/halt` and `scripts/check_ops_ids.py`.
+5. After the first live buy and the first live sale, confirm that `/positions` and `/history` match the account.
+
+In live mode `/stats` and `/history` leave out simulated trades.
 
 ## Setup
 

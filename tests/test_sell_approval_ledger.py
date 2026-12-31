@@ -25,11 +25,12 @@ import pytest
 from config import Config
 from database.models import initialize_db
 from database import queries
-from database.queries import create_position, create_recommendation
+from database.queries import create_recommendation
 from discord_bot.bot import SellApproveRejectView
 from risk import kill_switch
 from risk.preflight import BrokerSnapshot
 from schwab_client.quotes import Quote
+from tests.ledger_helpers import create_position
 
 NOW = datetime(2026, 8, 17, 15, 0, tzinfo=timezone.utc)  # 11:00 ET Mon
 APPROVER = 1001
@@ -191,16 +192,16 @@ async def test_an_ambiguous_sell_leaves_the_row_unknown_and_keeps_the_position()
 
 
 @pytest.mark.asyncio
-async def test_a_submitted_sell_closes_the_position_and_records_cost_basis():
+async def test_a_submitted_sell_leaves_the_position_open_until_it_fills():
     config = _config()
     rec_id = _sell_recommendation(config)
-    await _approve(_view(config, rec_id), _interaction())
+    interaction = _interaction()
+    await _approve(_view(config, rec_id), interaction)
 
     with sqlite3.connect(config.db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        trade = dict(conn.execute("SELECT * FROM trades WHERE side='sell'").fetchone())
-    assert trade["cost_basis"] == 150.0
-    assert _positions(config.db_path) == []
+        assert conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 0
+    assert [p["shares"] for p in _positions(config.db_path)] == [10]
+    assert "after the sale is confirmed" in interaction.followup.send.call_args[0][0]
 
 
 # --- guard 12: quantity revalidated against the broker ---
