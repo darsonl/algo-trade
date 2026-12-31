@@ -1,13 +1,16 @@
 """Suite-wide fixtures.
 
-Each pins something outside the code that a test must not depend on: the
-exchange calendar (the scan suite passed Monday to Friday and failed at
+Each pins something outside the code that a test must not depend on or write to:
+the .info archive and the project-size report (both live in the project folder),
+the exchange calendar (the scan suite passed Monday to Friday and failed at
 weekends) and the Schwab token file on this machine (the scan suite passed here
 and failed in CI, which has none).
 """
 from unittest.mock import patch
 
 import pytest
+
+from research import info_archive
 
 
 @pytest.fixture(autouse=True)
@@ -46,4 +49,21 @@ def _assume_a_fresh_schwab_login():
     real function, and tests that ARE about the alert patch it locally and win.
     """
     with patch("main.schwab_login_warning", return_value=None):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _keep_the_archive_out_of_the_project(tmp_path_factory, monkeypatch):
+    """Ranking tests feed made-up `.info` sheets; none may reach the real archive."""
+    monkeypatch.setattr(info_archive, "ARCHIVE_DIR", tmp_path_factory.mktemp("snapshots"))
+
+
+@pytest.fixture(autouse=True)
+def _no_project_size_report():
+    """Scan tests must not measure this folder or mark today's report as sent.
+
+    `main.daily_size_report` is patched, not `project_size`, so
+    `tests/test_project_size.py` still exercises the real functions.
+    """
+    with patch("main.daily_size_report", return_value=None):
         yield

@@ -7,6 +7,8 @@ from pathlib import Path
 from tenacity import retry, stop_after_attempt, wait_exponential
 import yfinance as yf
 
+from research import info_archive
+
 _retry = retry(
     wait=wait_exponential(multiplier=1, min=2, max=30),
     stop=stop_after_attempt(3),
@@ -322,9 +324,11 @@ def get_top_sp500_by_fundamentals(config) -> list[str]:
     tickers = get_sp500_tickers()
     scored: list[tuple[float, float, str]] = []  # (eps, roe, ticker)
     volumes: dict[str, float | None] = {}
+    sheets: list[tuple] = []  # every .info fetched here, for the archive
     for t in tickers:
         try:
             info = yf.Ticker(t).info
+            sheets.append((t, info_archive.utc_now(), info))
             eps = info.get("trailingEps") or 0.0
             roe = info.get("returnOnEquity") or 0.0
             scored.append((eps, roe, t))
@@ -334,6 +338,8 @@ def get_top_sp500_by_fundamentals(config) -> list[str]:
         except Exception:
             continue
         time.sleep(0.15)
+
+    info_archive.save_snapshot(sheets)  # never raises
 
     if not scored:
         # All per-ticker fetches failed; fall back to unranked slice without caching

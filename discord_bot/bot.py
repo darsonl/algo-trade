@@ -1295,6 +1295,15 @@ class TradingBot(discord.Client):
         )
         return True
 
+    async def send_status(self, message: str) -> None:
+        """Post a routine status line. Raises if Discord refuses it.
+
+        Not an ops alert: nothing is wrong, and a missed one is not worth
+        redelivering later, so it skips the prefix and the durable outbox.
+        """
+        channel = await self._resolve_channel()
+        await channel.send(message)
+
     async def send_ops_alert(self, message: str) -> None:
         """Persist an operational alert, then try to deliver it to Discord.
 
