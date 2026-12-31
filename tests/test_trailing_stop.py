@@ -29,6 +29,12 @@ def test_exactly_the_percentage_below_the_high_is_due(last, state):
     assert r.last_close == last and r.last_date == BOUGHT + timedelta(days=2)
 
 
+def test_rounding_noise_on_an_expensive_stock_does_not_hide_a_due_stop():
+    # $1,280.70 and $1,024.56, exactly 20% apart, as Yahoo's 32-bit floats.
+    assert _judge([1280.699951171875, 1024.56005859375]).state == "due"
+    assert _judge([1280.699951171875, 1024.57]).state == "not_due"
+
+
 def test_the_percentage_is_the_setting_not_a_constant():
     assert _judge([100.0, 85.0], pct=10.0).state == "due"
     assert _judge([100.0, 85.0], pct=20.0).state == "not_due"

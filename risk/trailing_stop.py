@@ -14,8 +14,10 @@ from typing import Literal
 from screener.daily_prices import DailyPrices
 
 # Yahoo's closes are 32-bit floats: 341.54 arrives as 341.5400085. Compared raw,
-# a close exactly on the stop could land on either side of it.
-_PRICE_DECIMALS = 4
+# a close exactly on the stop could land on either side of it. The error grows
+# with the price (up to 6e-8 of it, in the close and in the high alike), so the
+# allowance is a share of the price. It is under a cent below $40,000.
+_FLOAT32_TOLERANCE = 2.5e-7
 
 
 @dataclass(frozen=True)
@@ -70,7 +72,7 @@ def evaluate_stop(
             highest_close, highest_date = close, day
     last_date, last_close = prices.closes[-1]
     stop_price = highest_close * (1 - stop_pct / 100)
-    due = round(last_close, _PRICE_DECIMALS) <= round(stop_price, _PRICE_DECIMALS)
+    due = last_close <= stop_price * (1 + _FLOAT32_TOLERANCE)
     fall = (1 - last_close / highest_close) * 100
     return StopResult(
         state="due" if due else "not_due", judged=True,

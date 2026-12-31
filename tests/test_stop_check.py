@@ -188,9 +188,13 @@ async def test_a_split_withdraws_either_alert_and_asks_for_a_correction(
 @pytest.mark.asyncio
 async def test_a_split_is_reported_even_if_withdrawing_fails(bot, config, db_path):
     _hold(db_path)
+    _pending(db_path)
     with patch("risk.stop_check.queries.withdraw_sell_alert",
                side_effect=sqlite3.OperationalError("locked")):
         assert await _check(bot, config, SPLIT) == {"AAPL"}
+    assert "1 split, needs a correction" in _summary(bot)
+    assert "correct_position.py correct AAPL" in _summary(bot)
+    assert "DO NOT approve an older sell alert" in _summary(bot)
 
 
 @pytest.mark.asyncio
@@ -349,6 +353,80 @@ async def test_a_change_during_the_download_wins(bot, config, db_path, sql, expe
         assert expected in _summary(bot)
     else:
         bot.send_ops_alert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found", [DUE, FINE, SPLIT])
+async def test_a_position_closed_during_the_download_is_left_out(bot, config, db_path, found):
+    _hold(db_path)
+
+    def prices(*_):
+        _sql(db_path, "UPDATE positions SET status = 'closed'")
+        return found
+
+    await _check(bot, config, prices)
+    bot.send_ops_alert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_correction_during_the_download_does_not_end_a_silence(bot, config, db_path):
+    """Not due on the old cost, still due on the new one: the Reject must stand."""
+    _hold(db_path)
+    _sql(db_path, "UPDATE positions SET stop_silenced = 1")
+
+    def prices(*_):
+        _sql(db_path, "UPDATE positions SET avg_cost_usd = 125")
+        return FINE
+
+    await _check(bot, config, prices)
+    assert _silenced(db_path) == 1
+    assert "the position changed during the check" in _summary(bot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change, done", [
+    ("UPDATE positions SET avg_cost_usd = 125", False),
+    ("UPDATE positions SET status = 'closed'", False),
+    ("UPDATE positions SET stop_silenced = 1", True),
+])
+async def test_ending_an_alert_rechecks_the_position_under_the_lock(db_path, change, done):
+    _hold(db_path)
+    rec_id = _pending(db_path)
+    judged = queries.get_open_positions(db_path)[0]
+    _sql(db_path, change)
+    result = queries.end_stop_alert(db_path, "AAPL", judged=judged, end_silence=True)
+    assert result == ((True, "old") if done else (False, None))
+    assert queries.get_recommendation(db_path, rec_id)["status"] == (
+        "expired" if done else "pending")
+
+
+@pytest.mark.asyncio
+async def test_a_stock_corrected_to_an_etf_gets_no_alert(bot, config, db_path):
+    _hold(db_path)
+
+    def last_price(_):          # after the re-read, so only the transaction can see it
+        _sql(db_path, "UPDATE positions SET asset_type = 'etf'")
+        return 78.0
+
+    with patch("risk.stop_check.fetch_daily_prices", return_value=DUE), \
+         patch("risk.stop_check.fetch_last_price", side_effect=last_price):
+        await run_stop_check(bot, config, NOW)
+    assert _recs(db_path) == []
+    assert "the position changed during the check" in _summary(bot)
+
+
+@pytest.mark.asyncio
+async def test_a_reject_during_a_repeat_scan_is_named_as_a_reject(bot, config, db_path):
+    _hold(db_path)
+    await _check(bot, config)
+    bot.send_ops_alert.reset_mock()
+
+    def prices(*_):
+        _sql(db_path, "UPDATE positions SET stop_silenced = 1")
+        return DUE
+
+    await _check(bot, config, prices)
+    assert "you rejected the alert" in _summary(bot)
 
 
 @pytest.mark.asyncio

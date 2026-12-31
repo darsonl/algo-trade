@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from datetime import date, datetime
 
 from database import queries
@@ -17,6 +18,8 @@ from screener.daily_prices import PricesUnavailable, fetch_daily_prices
 from screener.positions import fetch_last_price
 
 logger = logging.getLogger(__name__)
+
+_CHANGED = ("unknown", "the position changed during the check")
 
 # In the order the summary lists them. `not_due` is counted but not named.
 _LABELS = {
@@ -93,18 +96,39 @@ async def _check_position(bot, config, pos, instant, split) -> tuple[str, str] |
     )
 
     if result.state == "split":
-        # Recorded first: if withdrawing fails, the RSI/MACD check must still
+        # Recorded first: whatever fails next, the RSI/MACD check must still
         # skip a stock whose share count is wrong.
         split.add(ticker)
-        await _withdraw(bot, db_path, ticker, None)
-        return "split", (f"{result.reason}. Correct it with "
-                         f"`scripts/correct_position.py correct {ticker}`")
+
+    # The operator may have clicked, or corrected the position, during the download.
+    judged = pos
+    pos = next((p for p in queries.get_open_positions(db_path) if p["ticker"] == ticker), None)
+    if pos is None:
+        return None
+    if queries.position_changed(pos, judged):
+        return _CHANGED
+
+    if result.state == "split":
+        detail = (f"{result.reason}. Correct it with "
+                  f"`scripts/correct_position.py correct {ticker}`")
+        try:
+            message_id = queries.withdraw_sell_alert(db_path, ticker)
+        except sqlite3.Error as exc:
+            logger.error("Could not withdraw the sell alert for %s: %s", ticker, exc)
+            return "split", (f"{detail}. DO NOT approve an older sell alert for it: "
+                             "withdrawing it failed, and its share count is wrong")
+        if message_id:
+            await bot.retire_sell_message(message_id)
+        return "split", detail
     if result.state == "unknown":
         return "unknown", result.reason
     if result.state == "not_due":
-        await _withdraw(bot, db_path, ticker, "stop")
-        if result.judged:
-            queries.clear_stop_silenced(db_path, ticker)
+        done, message_id = queries.end_stop_alert(
+            db_path, ticker, judged=pos, end_silence=result.judged)
+        if not done:
+            return _CHANGED
+        if message_id:
+            await bot.retire_sell_message(message_id)
         return "not_due", result.reason
 
     if queries.has_blocking_order(db_path, ticker):
@@ -133,7 +157,7 @@ async def _alert(bot, config, pos, result: StopResult, instant) -> tuple[str, st
     if alert.refused == "no_position":
         return None
     if alert.refused == "changed":
-        return "unknown", "the position changed during the check"
+        return _CHANGED
     if alert.refused:
         return _REFUSED[alert.refused], result.reason
     if alert.replaced_message_id:
@@ -148,12 +172,6 @@ async def _alert(bot, config, pos, result: StopResult, instant) -> tuple[str, st
         ),
     )
     return ("failed" if outcome == "failed" else "alerted"), result.reason
-
-
-async def _withdraw(bot, db_path: str, ticker: str, sell_reason: str | None) -> None:
-    message_id = queries.withdraw_sell_alert(db_path, ticker, sell_reason)
-    if message_id:
-        await bot.retire_sell_message(message_id)
 
 
 def _summary(found: list[tuple[str, str, str]]) -> str:
