@@ -27,6 +27,7 @@ from market_time import (
 
 from config import Config
 from keep_awake import hold_system_awake
+from project_size import daily_size_report, mark_reported
 from process_watchdog import handle_overdue, start_watchdog, watchdog_deadline
 from database.models import get_cursor, initialize_db
 from risk import kill_switch
@@ -539,6 +540,28 @@ async def alert_schwab_login(bot: TradingBot, config: Config, now=None) -> None:
         logger.exception("Schwab login check failed; continuing the scan")
 
 
+# Ceiling on the size report. discord.py retries a refused send on its own, and
+# the scan holds its lock meanwhile: a long enough stall would skip the ETF scan.
+SIZE_REPORT_TIMEOUT_S = 30
+
+
+async def report_project_size(bot: TradingBot) -> None:
+    """Post the project folder's size to Discord, once per session.
+
+    Called first by both scans, so whichever runs first reports. Recorded only
+    after Discord accepts it, so the later scan retries a failed send. Never
+    raises -- it is reporting, and must not abort the scan it runs in.
+    """
+    try:
+        async with asyncio.timeout(SIZE_REPORT_TIMEOUT_S):
+            report = await asyncio.to_thread(daily_size_report, market_session_date())
+            if report is not None:
+                await bot.send_status(report.message)
+                await asyncio.to_thread(mark_reported, report)
+    except Exception:
+        logger.exception("Project size report failed; continuing the scan")
+
+
 async def _drain_ops_outbox(bot: TradingBot) -> None:
     """Retry ops alerts stranded by an earlier Discord outage.
 
@@ -818,6 +841,7 @@ def _rsi_alert_skip_reason(config: Config, pos) -> str | None:
 async def _run_scan_locked(bot: TradingBot, config: Config) -> None:
     """Run the full screening pipeline and post qualifying tickers to Discord."""
     logger.info("Starting scan...")
+    await report_project_size(bot)
     await _drain_ops_outbox(bot)
     # Repeated on every scan: guard 11 blocks this ticker until a human
     # runs /resolve, and an alert nobody repeats is a block nobody sees.
@@ -1322,6 +1346,7 @@ async def run_scan_etf(bot: TradingBot, config: Config) -> None:
 async def _run_scan_etf_locked(bot: TradingBot, config: Config) -> None:
     """Run the ETF screening pipeline and post qualifying tickers to Discord (per ETF-02)."""
     logger.info("Starting ETF scan...")
+    await report_project_size(bot)
     await _drain_ops_outbox(bot)
     # Repeated on every scan: guard 11 blocks this ticker until a human
     # runs /resolve, and an alert nobody repeats is a block nobody sees.

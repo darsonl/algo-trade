@@ -37,4 +37,7 @@ AGENTS.md
 .worktrees/
 sp500_cache.json
 sp500_top_cache.json
+# .info archive written by research/info_archive.py, and the last size report
+snapshots/
+project_size.json
 logs/
