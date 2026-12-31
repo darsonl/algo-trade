@@ -32,45 +32,59 @@ class SizeReport:
     message: str
 
 
-def _tree_size(path) -> int:
-    """Total file bytes under `path`. Links are not followed; unreadable entries are skipped."""
+def _entries(path, unreadable: list[str]) -> list[os.DirEntry]:
+    """Files and real folders directly inside `path`.
+
+    Links are left out, junctions included: `is_dir(follow_symlinks=False)` is
+    True for a junction, which could lead out of the project or back into it.
+    `is_junction` needs Python 3.12, which the bot runs on.
+    """
+    try:
+        with os.scandir(path) as found:
+            return [e for e in found
+                    if not e.is_symlink() and not getattr(e, "is_junction", bool)()]
+    except FileNotFoundError:
+        return []  # deleted while we were looking
+    except OSError:
+        unreadable.append(str(path))
+        return []
+
+
+def _entry_size(entry: os.DirEntry, unreadable: list[str]) -> int:
+    """Bytes in a file, or in every file below a folder."""
     total = 0
-    pending = [path]
+    pending = [entry]
     while pending:
+        current = pending.pop()
         try:
-            entries = os.scandir(pending.pop())
-        except OSError:
+            if current.is_dir(follow_symlinks=False):
+                pending.extend(_entries(current.path, unreadable))
+            else:
+                total += current.stat(follow_symlinks=False).st_size
+        except FileNotFoundError:
             continue
-        with entries:
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        pending.append(entry.path)
-                    elif entry.is_file(follow_symlinks=False):
-                        total += entry.stat(follow_symlinks=False).st_size
-                except OSError:
-                    continue  # deleted or locked while we were looking
+        except OSError:
+            unreadable.append(current.path)
     return total
 
 
-def measure(root: Path) -> dict[str, int]:
-    """Bytes used per labelled part of the project folder."""
+def _label(entry: os.DirEntry) -> str:
+    # The WAL sidecars hold committed rows, so they are the database too.
+    if entry.name.endswith((".db", ".db-wal", ".db-shm")):
+        return "Database"
+    return _LABELS.get(entry.name, _OTHER)
+
+
+def measure(root: Path, unreadable: list[str] | None = None) -> dict[str, int]:
+    """Bytes used per labelled part of the project folder.
+
+    Paths that could not be read are appended to `unreadable`.
+    """
+    unreadable = [] if unreadable is None else unreadable
     sizes: dict[str, int] = {}
-    with os.scandir(root) as entries:
-        for entry in entries:
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    label, size = _LABELS.get(entry.name, _OTHER), _tree_size(entry.path)
-                elif entry.is_file(follow_symlinks=False):
-                    # The WAL sidecars hold committed rows, so they are the database too.
-                    is_db = entry.name.endswith((".db", ".db-wal", ".db-shm"))
-                    label = "Database" if is_db else _OTHER
-                    size = entry.stat(follow_symlinks=False).st_size
-                else:
-                    continue
-            except OSError:
-                continue
-            sizes[label] = sizes.get(label, 0) + size
+    for entry in _entries(root, unreadable):
+        label = _label(entry)
+        sizes[label] = sizes.get(label, 0) + _entry_size(entry, unreadable)
     return sizes
 
 
@@ -93,7 +107,8 @@ def daily_size_report(session: datetime.date, root: Path = ROOT,
     last = _last_report(state_path)
     if last is not None and last[0] == session:
         return None
-    sizes = measure(root)
+    unreadable: list[str] = []
+    sizes = measure(root, unreadable)
     total = sum(sizes.values())
     headline = f"Project size: **{_human(total)}**"
     if last is not None:
@@ -101,6 +116,9 @@ def daily_size_report(session: datetime.date, root: Path = ROOT,
         headline += f" ({'-' if change < 0 else '+'}{_human(abs(change))} since {last[0]})"
     parts = sorted(sizes.items(), key=lambda item: item[1], reverse=True)
     lines = [headline, *(f"- {label}: {_human(size)}" for label, size in parts)]
+    if unreadable:
+        items = "1 item" if len(unreadable) == 1 else f"{len(unreadable)} items"
+        lines.append(f"{items} could not be read, so the total is too low")
     lines.append(f"Free disk space: {_human(shutil.disk_usage(root).free)}")
     return SizeReport(session, total, "\n".join(lines))
 

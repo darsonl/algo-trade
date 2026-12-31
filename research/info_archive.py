@@ -45,15 +45,18 @@ def save_snapshot(sheets: list[tuple[str, datetime.datetime, dict]]) -> Path | N
             raise FileExistsError(f"{dest.name} already exists")
         # Renamed into place once complete, so a crash cannot leave a truncated
         # file under a name that looks finished.
-        partial = dest.with_name(dest.name + ".partial")
-        with gzip.open(partial, "wt", encoding="utf-8") as out:
+        # "x" refuses a file another process is writing; `partial` is set only
+        # once it is ours, so the cleanup below cannot delete theirs.
+        name = dest.with_name(dest.name + ".partial")
+        with gzip.open(name, "xt", encoding="utf-8") as out:
+            partial = name
             for ticker, fetched_at, info in rows:
                 # default=str: one unexpected value must not cost all 500 sheets.
                 out.write(json.dumps(
                     {"ticker": ticker, "fetched_at": fetched_at.isoformat(), "info": info},
                     default=str,
                 ) + "\n")
-        os.replace(partial, dest)
+        os.rename(partial, dest)  # not replace: on Windows, rename refuses to overwrite
         logger.info("Archived %d of %d .info sheets to %s", len(rows), len(sheets), dest.name)
         return dest
     except Exception:

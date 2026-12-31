@@ -1,5 +1,9 @@
 """The daily project-size report: what it counts, once a session, never fatal."""
+import asyncio
 import datetime
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -104,3 +108,47 @@ async def test_a_status_message_is_not_an_ops_alert():
     bot = SimpleNamespace(_resolve_channel=AsyncMock(return_value=channel))
     await TradingBot.send_status(bot, "hello")
     channel.send.assert_awaited_once_with("hello")
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_discord_cannot_hold_up_the_scan(monkeypatch):
+    monkeypatch.setattr(main, "SIZE_REPORT_TIMEOUT_S", 0.05)
+    bot = AsyncMock()
+    started = asyncio.Event()
+
+    async def stall(_message):
+        started.set()
+        await asyncio.Event().wait()  # never returns
+
+    bot.send_status.side_effect = stall
+    with patch("main.daily_size_report", return_value=REPORT), patch("main.mark_reported") as mark:
+        await asyncio.wait_for(main.report_project_size(bot), timeout=5)
+    assert started.is_set()
+    mark.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or sys.version_info < (3, 12),
+                    reason="junctions are a Windows feature, detectable from Python 3.12")
+def test_a_junction_is_not_followed(project, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "big.bin").write_bytes(b"x" * 9_000_000)
+    before = project_size.measure(project)
+    for link in (project / "top", project / "tests" / "nested"):
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                       check=True, capture_output=True)
+    assert project_size.measure(project) == before
+
+
+def test_an_unreadable_folder_is_reported_not_hidden(project, state, monkeypatch):
+    real = os.scandir
+
+    def scandir(path):
+        if str(path).endswith("deep"):
+            raise PermissionError("locked")
+        return real(path)
+
+    assert "could not be read" not in project_size.daily_size_report(DAY, project, state).message
+    monkeypatch.setattr(project_size.os, "scandir", scandir)
+    message = project_size.daily_size_report(DAY, project, state).message
+    assert "1 item could not be read, so the total is too low" in message

@@ -540,6 +540,11 @@ async def alert_schwab_login(bot: TradingBot, config: Config, now=None) -> None:
         logger.exception("Schwab login check failed; continuing the scan")
 
 
+# Ceiling on the size report. discord.py retries a refused send on its own, and
+# the scan holds its lock meanwhile: a long enough stall would skip the ETF scan.
+SIZE_REPORT_TIMEOUT_S = 30
+
+
 async def report_project_size(bot: TradingBot) -> None:
     """Post the project folder's size to Discord, once per session.
 
@@ -548,10 +553,11 @@ async def report_project_size(bot: TradingBot) -> None:
     raises -- it is reporting, and must not abort the scan it runs in.
     """
     try:
-        report = await asyncio.to_thread(daily_size_report, market_session_date())
-        if report is not None:
-            await bot.send_status(report.message)
-            await asyncio.to_thread(mark_reported, report)
+        async with asyncio.timeout(SIZE_REPORT_TIMEOUT_S):
+            report = await asyncio.to_thread(daily_size_report, market_session_date())
+            if report is not None:
+                await bot.send_status(report.message)
+                await asyncio.to_thread(mark_reported, report)
     except Exception:
         logger.exception("Project size report failed; continuing the scan")
 

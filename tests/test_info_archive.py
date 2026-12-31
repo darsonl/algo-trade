@@ -52,8 +52,17 @@ def test_an_existing_file_is_never_overwritten(archive):
     assert _read(path)[0]["ticker"] == "AAA"
 
 
+def test_another_process_writing_the_same_file_is_left_alone(archive):
+    archive.mkdir()
+    theirs = archive / "2027-01-04T143805Z.jsonl.gz.partial"
+    theirs.write_bytes(b"half written")
+    assert info_archive.save_snapshot([("AAA", AT, {"x": 1})]) is None
+    assert [p.name for p in archive.iterdir()] == [theirs.name]
+    assert theirs.read_bytes() == b"half written"
+
+
 def test_a_failed_write_is_logged_and_leaves_nothing_behind(archive, monkeypatch, caplog):
-    monkeypatch.setattr(info_archive.os, "replace", MagicMock(side_effect=OSError("disk full")))
+    monkeypatch.setattr(info_archive.os, "rename", MagicMock(side_effect=OSError("disk full")))
     assert info_archive.save_snapshot([("AAA", AT, {"x": 1})]) is None
     assert list(archive.iterdir()) == []
     assert "Could not archive" in caplog.text
