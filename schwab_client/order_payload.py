@@ -120,23 +120,52 @@ def _symbol(payload: dict) -> str | None:
     return None
 
 
-def names_another_order(payload: dict, ticker: str, side: str) -> str | None:
-    """Why this payload cannot be the order we hold for ticker, or None.
+def same_symbol(a, b) -> bool:
+    """A share class is written BRK-B, BRK.B or BRK/B depending on who is asked."""
+    def _split(symbol) -> str:
+        return re.sub(r"[-./ ]", ".", str(symbol).strip().upper())
 
-    An id typed into `/resolve adopt` may belong to some other order, and its
-    fills would now change this stock's position. A payload that names no
-    symbol or side is not contradicted. Punctuation is ignored, because a share
-    class is written BRK-B, BRK.B or BRK/B depending on who is asked.
+    return _split(a) == _split(b)
+
+
+def names_another_order(
+    payload: dict, ticker: str, side: str, broker_order_id: str, strict: bool = False,
+) -> str | None:
+    """Why this payload is not the order we hold for ticker, or None.
+
+    Its fills change this stock's position, so they must be this order's. A
+    detail the payload leaves out is not a contradiction, except with `strict`,
+    which is for an id a person typed.
     """
-    def _plain(symbol) -> str:
-        return re.sub(r"[^A-Z0-9]", "", str(symbol).upper())
-
-    symbol, payload_side = _symbol(payload), _side(payload)
-    if symbol and _plain(symbol) != _plain(ticker):
+    symbol, payload_side, payload_id = _symbol(payload), _side(payload), payload.get("orderId")
+    if strict and not (symbol and payload_side and payload_id):
+        return "Schwab does not say which stock it is for, or whether it is a buy or a sell"
+    if payload_id and str(payload_id) != str(broker_order_id):
+        return f"Schwab answered about order {payload_id} instead"
+    legs = payload.get("orderLegCollection")
+    if isinstance(legs, list) and len(legs) > 1:
+        return "it trades more than one thing"
+    if symbol and not same_symbol(symbol, ticker):
         return f"Schwab says it is for {symbol}, not {ticker}"
     if payload_side and payload_side != side:
         return f"Schwab says it is a {payload_side}, not a {side}"
     return None
+
+
+def _positive(value) -> float | None:
+    """A finite number above zero, or None. A bool is not a number here."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if 0 < number < math.inf else None
+
+
+def order_terms(payload: dict) -> tuple[float | None, float | None]:
+    """An order's (quantity, limit price). None for either that is unusable."""
+    return _positive(payload.get("quantity")), _positive(payload.get("price"))
 
 
 def _execution_legs(payload: dict) -> list[dict]:
@@ -183,36 +212,44 @@ def untrustworthy_fill(status: str, payload: dict) -> str | None:
     A definitively refused order needs no quantity: the broker turned it down
     outright, so the zero is real.
     """
-    shares, notional = extract_fills(payload)
-    if status in DEFINITIVELY_UNFILLED_STATUSES and shares == 0:
-        return None
-    if payload.get("filledQuantity") in (None, ""):
+    if status in DEFINITIVELY_UNFILLED_STATUSES:
+        return None  # `map_broker_status` calls it this only without any fills
+    reported = payload.get("filledQuantity")
+    if reported in (None, ""):
         return "the payload reports no filledQuantity"
-    if not math.isfinite(shares) or shares < 0:
-        return f"the filled quantity is {shares}"
-    if status == "filled" and shares == 0:
+    # `== 0` admits False, and "0" is a zero too.
+    is_zero = not isinstance(reported, bool) and reported in (0, "0", "0.0")
+    shares = 0.0 if is_zero else _positive(reported)
+    if shares is None:
+        return f"the filled quantity is {reported!r}"
+    if status == "filled" and is_zero:
         return "it is reported as filled, with a filled quantity of zero"
 
     legs = _execution_legs(payload)
-    if shares > 0 and not notional > 0:
+    if shares > 0 and not legs:
         return f"{shares:g} shares reported with no execution prices to value them"
-    if any(not 0 < float(leg.get("price") or 0.0) < math.inf for leg in legs):
-        return "an execution has no usable price"
-    executed = sum(float(leg.get("quantity") or 0.0) for leg in legs)
-    # Written as "not within", so that a NaN is refused rather than accepted.
-    if not abs(executed - shares) <= _FILL_QUANTITY_TOLERANCE:
+    executed = 0.0
+    for leg in legs:
+        quantity, price = _positive(leg.get("quantity")), _positive(leg.get("price"))
+        if quantity is None or price is None or not math.isfinite(quantity * price):
+            return "an execution has no usable quantity or price"
+        executed += quantity
+    if abs(executed - shares) > _FILL_QUANTITY_TOLERANCE:
         return f"the executions add up to {executed:g} shares, not the {shares:g} filled"
     return None
 
 
 def extract_fill_time(payload: dict) -> datetime | None:
-    """When the order first filled, in UTC, or None if the payload cannot say."""
+    """When the order first filled, in UTC, or None if the payload cannot say.
+
+    A time without a zone is not used: read as UTC, a bare date falls on the
+    day before in New York.
+    """
     times = []
     for leg in _execution_legs(payload):
         when = _as_datetime(leg.get("time"))
-        if when is not None:
-            times.append(when.replace(tzinfo=timezone.utc) if when.tzinfo is None
-                         else when.astimezone(timezone.utc))
+        if when is not None and when.tzinfo is not None:
+            times.append(when.astimezone(timezone.utc))
     return min(times, default=None)
 
 
@@ -247,23 +284,25 @@ def extract_replacement(payload: dict) -> tuple[Replacement | None, str | None]:
     if successor_id in (None, ""):
         return None, "replacing order has no orderId"
 
-    quantity = successor.get("quantity")
-    if quantity in (None, "") or float(quantity) <= 0:
+    quantity, limit_price = order_terms(successor)
+    if quantity is None:
         return None, "replacing order reports no quantity"
+    if limit_price is None and successor.get("price") not in (None, ""):
+        # A zero limit would reserve nothing for an order that costs money.
+        return None, f"replacing order has an unusable price ({successor['price']!r})"
 
     symbol = _symbol(successor)
     side = _side(successor)
     if not symbol or not side:
         return None, "replacing order does not identify a symbol and side"
 
-    price = successor.get("price")
     return (
         Replacement(
             successor_id=str(successor_id),
             symbol=symbol,
             side=side,
-            quantity=float(quantity),
-            limit_price=float(price) if price not in (None, "") else None,
+            quantity=quantity,
+            limit_price=limit_price,
         ),
         None,
     )
@@ -286,6 +325,12 @@ def map_broker_status(payload: dict) -> OrderStatusUpdate:
     `submit_unknown` for a human -- never terminal.
     """
     broker_status = payload.get("status")
+
+    if broker_status == "REJECTED" and (
+            payload.get("filledQuantity") or _execution_legs(payload)):
+        # A refused order releases all its capital, so one that also reports
+        # fills is not treated as refused.
+        return OrderStatusUpdate(status="cancelled", terminal=True)
 
     if broker_status in SWEEP_TERMINAL_BROKER_STATUSES:
         return OrderStatusUpdate(

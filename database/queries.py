@@ -23,6 +23,8 @@ from schwab_client.order_payload import (
     SWEEP_TERMINAL_BROKER_STATUSES,
     extract_fills,
     extract_replacement,
+    order_terms,
+    same_symbol,
     untrustworthy_fill,
 )
 
@@ -1091,6 +1093,35 @@ def _mark(conn, order_id: int, status: str, reason: str) -> None:
     )
 
 
+def record_submission(conn, order_id: int, rec_id: int, outcome) -> None:
+    """Record what sending an order turned out to be.
+
+    Only `submit_failed` reopens the recommendation. An ambiguous outcome
+    leaves it `approved` on purpose: reopening invites a second human approval
+    and a second real order for something that may already exist (spec §3).
+
+    An answer can arrive after the sweep called the order stranded and the
+    operator settled it. Their decision stands, and an alert reports the answer.
+    """
+    order = get_order(conn, order_id)
+    untouched = order["broker_order_id"] is None and order["status"] in (
+        "pending_submit", "submit_unknown")
+    if not untouched:
+        enqueue_ops_alert(conn, (
+            f"A late answer arrived for order #{order_id} ({order['side']} "
+            f"{order['ticker']}), which was already settled as {order['status']!r}: "
+            f"{outcome.status}, Schwab id {outcome.broker_order_id or 'none'}. Nothing "
+            "was changed. Check Schwab for an order the bot is not tracking."
+        ))
+    elif outcome.status == "submitted":
+        attach_broker_order_id(conn, order_id, outcome.broker_order_id)
+    elif outcome.status == "submit_failed":
+        mark_order_submit_failed(conn, order_id, outcome.message)
+        reopen_recommendation_tx(conn, rec_id)
+    else:
+        mark_order_submit_unknown(conn, order_id, outcome.message)
+
+
 def mark_order_submit_unknown(conn, order_id: int, reason: str) -> None:
     """The submission outcome was ambiguous — the order MAY exist at the broker.
 
@@ -1233,6 +1264,7 @@ def resolve_order_manually(
     actor: str,
     evidence: str,
     broker_order_id: str | None = None,
+    payload: dict | None = None,
 ) -> int:
     """Apply an operator's decision about an unresolved order. Returns the event id.
 
@@ -1244,6 +1276,9 @@ def resolve_order_manually(
     stranded by a crash reaches that state through sweep_stale_pending_submits;
     resolving an already-resolved order would let an operator overwrite state the
     broker actually reported.
+
+    `payload` is Schwab's own description of an adopted order. The order may
+    have been edited since we sent it, so its size and price are what counts.
     """
     if resolution not in RESOLUTIONS:
         raise ValueError(f"unknown resolution {resolution!r}; expected one of {RESOLUTIONS}")
@@ -1264,21 +1299,47 @@ def resolve_order_manually(
         )
 
     if resolution == "adopt":
-        if not (broker_order_id or "").strip():
+        broker_order_id = (broker_order_id or "").strip()
+        if not broker_order_id:
             raise ValueError("adopt requires the broker order id to attach")
+        shares, limit_price = order["requested_shares"], order["limit_price"]
+        if payload is not None:
+            shares, limit_price = order_terms(payload)
+            if shares is None or (limit_price is None and payload.get("price") is not None):
+                raise ValueError("Schwab does not give a usable quantity and price for it")
         # Deliberately does NOT touch fills_observed: adopting says where the
         # order is, not what it filled, so the full commitment stands until
         # someone actually reads fill data.
-        attach_broker_order_id(conn, order_id, broker_order_id)
+        new_status = "submitted"
+        adopted_id = order_id
+        if order["broker_order_id"] not in (None, broker_order_id):
+            # This row is an order Schwab replaced, and it may have filled in
+            # part. It keeps its own row and full commitment.
+            mark_order_terminal_unobserved(
+                conn, order_id, "cancelled", "replaced; its fills were never read")
+            new_status = "cancelled"
+            adopted_id = create_order(
+                conn, order["recommendation_id"], order["ticker"], order["side"],
+                order["order_type"], shares, order["reference_price"], limit_price)
+            conn.execute("UPDATE orders SET predecessor_order_id = ? WHERE id = ?",
+                         (order_id, adopted_id))
+        else:
+            conn.execute(
+                "UPDATE orders SET requested_shares = ?, limit_price = ? WHERE id = ?",
+                (shares, limit_price, order_id))
+        attach_broker_order_id(conn, adopted_id, broker_order_id)
         # The ambiguity is settled: we know WHICH order is ours, so its own
         # economics govern and the worst-case candidate reservation lapses.
         _clear_reservation_override(conn, order_id)
-        new_status = "submitted"
     elif resolution == "confirmed_absent":
         # The one zero-fill a human can vouch for. submit_failed is the existing
         # "definitively never landed" status, so capital releases through the
         # same rule as a broker refusal rather than a second special case.
-        _mark(conn, order_id, "submit_failed",
+        #
+        # Not for an order that had a Schwab id: that one existed and may have
+        # filled in part, so it stays counted against its day's limit.
+        new_status = "cancelled" if order["broker_order_id"] else "submit_failed"
+        _mark(conn, order_id, new_status,
               f"operator confirmed absent at broker: {evidence}")
         _clear_reservation_override(conn, order_id)
         # Nothing will ever complete it now, and `approved` blocks the stock.
@@ -1287,7 +1348,6 @@ def resolve_order_manually(
             "WHERE id = ? AND status = 'approved'",
             (order["recommendation_id"],),
         )
-        new_status = "submit_failed"
     else:  # keep_blocked
         new_status = previous_status
 
@@ -1365,7 +1425,7 @@ def adopt_replacement(conn, order_id: int, payload: dict, max_depth: int = 10) -
         _unresolved(reason)
         return None
 
-    if replacement.symbol != order["ticker"] or replacement.side != order["side"]:
+    if not same_symbol(replacement.symbol, order["ticker"]) or replacement.side != order["side"]:
         _unresolved(
             f"successor is {replacement.side} {replacement.symbol}, "
             f"predecessor was {order['side']} {order['ticker']}"
@@ -1392,7 +1452,7 @@ def adopt_replacement(conn, order_id: int, payload: dict, max_depth: int = 10) -
     successor_id = create_order(
         conn,
         recommendation_id=order["recommendation_id"],
-        ticker=replacement.symbol,
+        ticker=order["ticker"],
         side=replacement.side,
         order_type="limit" if replacement.limit_price is not None else "market",
         requested_shares=replacement.quantity,

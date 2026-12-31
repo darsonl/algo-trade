@@ -15,6 +15,7 @@ import main
 from config import Config
 from database import queries
 from database.models import get_cursor, immediate_transaction, initialize_db
+from database.order_accounting import order_commitment
 from schwab_client.order_payload import extract_fill_time, untrustworthy_fill
 from tests.ledger_helpers import create_position, create_trade
 
@@ -68,8 +69,12 @@ def _successor(broker_id="B2", quantity=5, price=105.0, symbol="AAPL", instructi
 
 
 async def _sweep(config, *payloads, **by_id):
+    """`payloads[0]` answers for B1; any id not named is still working."""
+    if payloads:
+        by_id.setdefault("B1", payloads[0])
+
     def fetch(cfg, broker_id):
-        answer = by_id.get(broker_id, payloads[0] if payloads else None)
+        answer = by_id.get(broker_id, {"status": "WORKING"})
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -242,6 +247,14 @@ UNTRUSTED = {
     "nan filled": _payload(filled=NAN),
     "nan price": _payload(legs=((10, NAN),)),
     "rejected yet filled": _payload("REJECTED", 10, ()),
+    "rejected yet executed": _payload("REJECTED", MISSING, ((10, 100.0),)),
+    "text for a quantity": _payload(filled="lots"),
+    "text for a price": _payload(legs=((10, "cheap"),)),
+    "a list for a quantity": _payload("CANCELED", [], ()),
+    "false for a quantity": _payload("CANCELED", False, ()),
+    "true for a quantity": _payload(filled=True, legs=((True, 100.0),)),
+    "a negative execution": _payload(legs=((11, 100.0), (-1, 200.0))),
+    "an infinite total": _payload(legs=((10, 1e308),)),
 }
 
 
@@ -258,6 +271,7 @@ async def test_untrusted_fills_record_nothing_and_alert(config, side, payload):
     assert _trades(config) == []
     assert _position(config) == before
     assert _get(config, order_id)["fills_observed"] == 0
+    assert order_commitment(_get(config, order_id)) == 10 * 101.0
     assert _rec_status(config, rec_id) == "completed"
     alert, = _alerts(config)
     assert "B1" in alert and "AAPL" in alert
@@ -276,7 +290,7 @@ def test_executions_must_match_within_a_millionth_of_a_share(legs, trusted):
 
 def test_the_fill_time_is_the_earliest_and_in_utc():
     legs = [{"time": "2026-08-18T10:00:00-0400"}, {"time": "2026-08-18T13:45:00Z"},
-            {"time": "nonsense"}, {}]
+            {"time": "nonsense"}, {}, {"time": "2026-08-18"}, {"time": "2026-08-18T09:00:00"}]
     payload = {"orderActivityCollection": [{"executionLegs": legs}, {"executionLegs": None}]}
     assert extract_fill_time(payload) == datetime(2026, 8, 18, 13, 45, tzinfo=timezone.utc)
     assert extract_fill_time({}) is None
@@ -423,7 +437,6 @@ async def test_a_replaced_order_with_untrusted_fills_is_followed_and_counts_twic
     old, new = _rows(config, "SELECT * FROM orders ORDER BY id")
     assert (old["status"], old["fills_observed"]) == ("cancelled", 0)
     assert (new["status"], new["broker_order_id"]) == ("submitted", "B2")
-    from database.order_accounting import order_commitment
     assert order_commitment(old) + order_commitment(new) == 10 * 101.0 + 5 * 105.0
     assert _rec_status(config, rec_id) == "approved"
     assert "B1" in _alerts(config)[0]
@@ -460,7 +473,7 @@ async def test_an_order_waiting_to_be_replaced_is_left_open(config):
 async def test_one_alert_names_every_order_that_could_not_be_settled(config):
     for broker_id, ticker in (("B1", "AAPL"), ("B2", "MSFT"), ("B3", "NVDA")):
         _order(config, broker_id=broker_id, ticker=ticker)
-    done = await _sweep(config, B1=RuntimeError("503"), B2=_payload(filled="lots"),
+    done = await _sweep(config, B1=RuntimeError("503"), B2={"orderId": "B2"},
                         B3=_payload())
     assert done == 1
     alert, = _alerts(config)
@@ -580,8 +593,124 @@ async def test_a_share_class_written_differently_is_the_same_stock(config):
 # --- from the click to the position ---
 
 @pytest.mark.asyncio
-async def test_a_dry_run_asks_schwab_nothing(config):
-    order_id, _ = _order(config, broker_id=None)
-    config.dry_run = True
-    await _sweep(config, RuntimeError("must not be called"))
-    assert _get(config, order_id)["status"] == "pending_submit"
+async def test_a_chain_that_finished_is_recorded_in_one_scan(config):
+    _, rec_id = _order(config)
+    def replaced(by):
+        return _payload("REPLACED", 0, (), replacingOrderCollection=[_successor(by)])
+    assert await _sweep(config, B1=replaced("B2"), B2=replaced("B3"),
+                        B3=_payload(filled=5, legs=((5, 104.0),))) == 1
+    assert _position(config)["shares"] == 5
+    assert _rec_status(config, rec_id) == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terms", [
+    {"price": 0}, {"price": -1}, {"price": "x"}, {"quantity": "x"}, {"quantity": 0}])
+async def test_a_replacement_with_unusable_terms_asks_for_a_human(config, terms):
+    order_id, _ = _order(config)
+    await _sweep(config, _payload("REPLACED", 0, (), replacingOrderCollection=[
+        {**_successor(), **terms}]))
+    assert _get(config, order_id)["status"] == "submit_unknown"
+    assert len(_rows(config, "SELECT * FROM orders")) == 1
+
+
+def _replaced_by_unknown(config):
+    order_id, rec_id = _order(config)
+    with get_cursor(config.db_path) as conn:
+        queries.mark_order_submit_unknown(conn, order_id, "replaced by something")
+    return order_id, rec_id
+
+
+@pytest.mark.asyncio
+async def test_adopting_a_replacement_keeps_the_old_order_counted(config):
+    order_id, rec_id = _replaced_by_unknown(config)
+    with immediate_transaction(config.db_path) as conn:
+        queries.resolve_order_manually(
+            conn, order_id, "adopt", "op", "seen", "B2",
+            payload={"orderId": "B2", "quantity": 20, "price": 150.0})
+    old, new = _rows(config, "SELECT * FROM orders ORDER BY id")
+    assert (old["broker_order_id"], old["status"]) == ("B1", "cancelled")
+    assert (new["broker_order_id"], new["predecessor_order_id"]) == ("B2", order_id)
+    assert order_commitment(old) == 1010.0 and order_commitment(new) == 3000.0
+
+    await _sweep(config, B2=_payload(filled=20, legs=((20, 149.0),)))
+    assert _position(config)["shares"] == 20
+    assert _rec_status(config, rec_id) == "completed"
+
+
+def test_no_replacement_found_still_counts_what_the_old_order_may_have_filled(config):
+    order_id, rec_id = _replaced_by_unknown(config)
+    _resolve(config, order_id, "confirmed_absent")
+    assert order_commitment(_get(config, order_id)) == 1010.0
+    assert _rec_status(config, rec_id) == "expired"
+
+
+# --- an answer to a submission that comes late ---
+
+def _outcome(status, broker_id=None):
+    return MagicMock(status=status, broker_order_id=broker_id, message="m")
+
+
+@pytest.mark.parametrize("resolution, broker_id, settled", [
+    ("adopt", "B5", "submitted"), ("confirmed_absent", None, "submit_failed")])
+@pytest.mark.parametrize("late", [
+    _outcome("submitted", "B6"), _outcome("submit_failed"), _outcome("submit_unknown")])
+def test_a_late_answer_does_not_overrule_the_operator(
+        config, resolution, broker_id, settled, late):
+    order_id, rec_id = _order(config, broker_id=None)
+    with get_cursor(config.db_path) as conn:
+        queries.mark_order_submit_unknown(conn, order_id, "stranded")
+    _resolve(config, order_id, resolution, broker_id)
+    before = _rec_status(config, rec_id)
+    with immediate_transaction(config.db_path) as conn:
+        queries.record_submission(conn, order_id, rec_id, late)
+    row = _get(config, order_id)
+    assert (row["status"], row["broker_order_id"]) == (settled, broker_id)
+    assert _rec_status(config, rec_id) == before
+    assert "late answer" in _alerts(config)[0]
+
+
+def test_a_late_answer_settles_an_order_nobody_touched(config):
+    order_id, rec_id = _order(config, broker_id=None)
+    with get_cursor(config.db_path) as conn:
+        queries.mark_order_submit_unknown(conn, order_id, "stranded")
+        queries.record_submission(conn, order_id, rec_id, _outcome("submitted", "B6"))
+    assert _get(config, order_id)["status"] == "submitted"
+    assert _alerts(config) == []
+
+
+# --- what could silence the alerts, or slip past the ceilings ---
+
+@pytest.mark.asyncio
+async def test_an_outage_with_many_orders_stays_within_discords_limit(config):
+    for n in range(80):
+        _order(config, ticker=f"T{n:02d}", broker_id=f"{n:013d}")
+    with patch.object(main, "fetch_order", side_effect=RuntimeError("503")):
+        await main.sweep_terminal_recommendations(config)
+    alerts = _alerts(config)
+    assert len(alerts) > 1
+    assert all(len(f"[OPS ALERT] {a}") <= 2000 for a in alerts)
+    assert all(f"T{n:02d}" in " ".join(alerts) for n in range(80))
+
+
+@pytest.mark.asyncio
+async def test_an_order_is_not_settled_in_the_middle_of_an_approval(config):
+    import asyncio
+    import threading
+    from discord_bot.bot import approval_gate
+    order_id, _ = _order(config)
+    asked, answer = threading.Event(), threading.Event()
+
+    def fetch(cfg, broker_id):
+        asked.set()
+        assert answer.wait(5)
+        return _payload()
+
+    with patch.object(main, "fetch_order", side_effect=fetch):
+        sweep = asyncio.create_task(main.sweep_terminal_recommendations(config))
+        assert await asyncio.to_thread(asked.wait, 5)
+        async with approval_gate():
+            answer.set()
+            await asyncio.sleep(0.2)
+            assert _get(config, order_id)["status"] == "submitted"
+        assert await sweep == 1

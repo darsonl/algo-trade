@@ -33,9 +33,11 @@ from schwab_client.orders import (
     SubmissionOutcome,
     classify_submission,
     collect_broker_snapshot,
+    fetch_order,
 )
 from risk.resolution import report_unknown_submissions
 from schwab_client.auth import SchwabLoginRequired
+from schwab_client.order_payload import names_another_order
 from schwab_client.quotes import QuoteUnavailable, fetch_quote, marketable_sell_limit
 
 logger = logging.getLogger(__name__)
@@ -460,21 +462,8 @@ class ApproveRejectView(discord.ui.View):
         return outcome
 
     def _settle(self, order_id: int, outcome) -> None:
-        """Record what the submission turned out to be.
-
-        Only `submit_failed` reopens the recommendation. An ambiguous outcome
-        leaves it `approved` on purpose: reopening invites a second human
-        approval and a second real order for something that may already exist
-        (spec §3). Guard 11 blocks new buys of the ticker meanwhile.
-        """
-        with get_cursor(self.config.db_path) as conn:
-            if outcome.status == "submitted":
-                queries.attach_broker_order_id(conn, order_id, outcome.broker_order_id)
-            elif outcome.status == "submit_failed":
-                queries.mark_order_submit_failed(conn, order_id, outcome.message)
-                queries.reopen_recommendation_tx(conn, self.rec_id)
-            else:
-                queries.mark_order_submit_unknown(conn, order_id, outcome.message)
+        with immediate_transaction(self.config.db_path) as conn:
+            queries.record_submission(conn, order_id, self.rec_id, outcome)
 
     async def _report(self, interaction, decision, outcome) -> None:
         elapsed = f" (scan at {self.scan_time})" if self.scan_time else ""
@@ -696,15 +685,9 @@ class SellApproveRejectView(discord.ui.View):
         await asyncio.to_thread(self._settle, order_id, outcome)
         return outcome
 
-    def _settle(self, order_id, outcome) -> None:
-        with get_cursor(self.config.db_path) as conn:
-            if outcome.status == "submitted":
-                queries.attach_broker_order_id(conn, order_id, outcome.broker_order_id)
-            elif outcome.status == "submit_failed":
-                queries.mark_order_submit_failed(conn, order_id, outcome.message)
-                queries.reopen_recommendation_tx(conn, self.rec_id)
-            else:
-                queries.mark_order_submit_unknown(conn, order_id, outcome.message)
+    def _settle(self, order_id: int, outcome) -> None:
+        with immediate_transaction(self.config.db_path) as conn:
+            queries.record_submission(conn, order_id, self.rec_id, outcome)
 
     async def _report(self, interaction, outcome) -> None:
         if outcome.status == "submitted":
@@ -1221,29 +1204,65 @@ class TradingBot(discord.Client):
 
         actor = f"discord:{interaction.user.id}"
 
+        reply = interaction.response.send_message
+        broker_order_id = (broker_order_id or "").strip() or None
+
         def _write():
+            payload = None
+            if resolution == "adopt" and broker_order_id:
+                payload = self._read_order_to_adopt(order_id, broker_order_id)
             with immediate_transaction(self.config.db_path) as conn:
                 return queries.resolve_order_manually(
                     conn, order_id, resolution, actor=actor, evidence=evidence,
-                    broker_order_id=broker_order_id,
+                    broker_order_id=broker_order_id, payload=payload,
                 )
+
+        if resolution == "adopt":
+            # Asking Schwab can outlast Discord's 3-second reply window.
+            await interaction.response.defer()
+            reply = interaction.followup.send
 
         try:
             await asyncio.to_thread(_write)
         except ValueError as exc:
-            await interaction.response.send_message(f"Refused: {exc}", ephemeral=True)
+            await reply(f"Refused: {exc}", ephemeral=True)
             return
         except Exception as exc:
             logger.exception("/resolve write failed for order %s", order_id)
-            await interaction.response.send_message(
+            await reply(
                 f"Could not resolve order {order_id}: {exc}", ephemeral=True
             )
             return
 
-        await interaction.response.send_message(
+        await reply(
             f"Order #{order_id} resolved `{resolution}` by <@{interaction.user.id}>.\n"
             f"Evidence: {evidence}"
         )
+
+    def _read_order_to_adopt(self, order_id: int, broker_order_id: str) -> dict:
+        """Schwab's description of an order someone wants to adopt.
+
+        Raises ValueError unless Schwab confirms it is this stock and side. Its
+        fills will change the position, and an id Schwab does not know would
+        leave the stock blocked with no way back to `/resolve`.
+        """
+        with get_cursor(self.config.db_path) as conn:
+            order = queries.get_order(conn, order_id)
+        if order is None:
+            raise ValueError(f"no order with id {order_id}")
+        try:
+            payload = fetch_order(self.config, broker_order_id)
+        except Exception as exc:
+            # Not the message: an HTTP error quotes the URL, with the account in it.
+            raise ValueError(
+                f"Schwab order {broker_order_id} could not be read "
+                f"({type(exc).__name__}). Check the id and the Schwab login."
+            ) from None
+        wrong = names_another_order(
+            payload, order["ticker"], order["side"], broker_order_id, strict=True)
+        if wrong:
+            raise ValueError(f"{broker_order_id} is not this order: {wrong}")
+        return payload
 
     async def _deliver_ops_alert(self, alert_id: int, message: str) -> bool:
         """Attempt delivery of one already-persisted alert. True if it landed.

@@ -147,14 +147,52 @@ async def test_adopt_attaches_the_broker_id_and_marks_it_submitted(db_path):
     bot = _bot(_config(db_path))
     interaction = _interaction()
 
-    await bot._resolve_command(interaction, order_id=oid, resolution="adopt",
-                               evidence="saw it in the Schwab app",
-                               broker_order_id="BRK7")
+    with patch("discord_bot.bot.fetch_order", return_value=_schwab_order()):
+        await bot._resolve_command(interaction, order_id=oid, resolution="adopt",
+                                   evidence="saw it in the Schwab app",
+                                   broker_order_id=" BRK7 ")
 
+    interaction.response.defer.assert_awaited_once()
+    assert "resolved `adopt`" in _sent(interaction)
     with get_cursor(db_path) as conn:
         row = get_order(conn, oid)
-        assert row["status"] == "submitted"
-        assert row["broker_order_id"] == "BRK7"
+    assert (row["status"], row["broker_order_id"]) == ("submitted", "BRK7")
+    # Schwab's size and price, not the ones we sent.
+    assert (row["requested_shares"], row["limit_price"]) == (8.0, 150.0)
+
+
+def _schwab_order(**changes):
+    return {"orderId": "BRK7", "status": "WORKING", "quantity": 8, "price": 150.0,
+            "orderLegCollection": [{"instruction": "BUY",
+                                    "instrument": {"symbol": "AAPL"}}], **changes}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [
+    RuntimeError("404 for url https://api/accounts/SECRETHASH/orders/BRK7"),
+    _schwab_order(orderId="BRK8"),
+    _schwab_order(orderLegCollection=[]),
+    _schwab_order(orderLegCollection=[
+        {"instruction": "SELL", "instrument": {"symbol": "AAPL"}}]),
+    _schwab_order(orderLegCollection=[
+        {"instruction": "BUY", "instrument": {"symbol": "MSFT"}}]),
+    _schwab_order(quantity=0),
+    _schwab_order(price=0),
+], ids=["unreadable", "other id", "unnamed", "a sale", "other stock", "no size", "no price"])
+async def test_adopt_refuses_an_id_schwab_does_not_confirm(db_path, answer):
+    """It would decide this stock's position, or block it with no way back."""
+    oid = _unresolved(db_path)
+    interaction = _interaction()
+    fetch = {"side_effect": answer} if isinstance(answer, Exception) else {"return_value": answer}
+    with patch("discord_bot.bot.fetch_order", **fetch):
+        await _bot(_config(db_path))._resolve_command(
+            interaction, order_id=oid, resolution="adopt", evidence="e",
+            broker_order_id="BRK7")
+
+    assert "Refused" in _sent(interaction) and "SECRETHASH" not in _sent(interaction)
+    with get_cursor(db_path) as conn:
+        assert get_order(conn, oid)["status"] == "submit_unknown"
+        assert get_resolution_events(conn, oid) == []
 
 
 @pytest.mark.asyncio

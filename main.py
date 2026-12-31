@@ -56,7 +56,7 @@ from schwab_client.order_payload import (
 )
 from schwab_client.orders import fetch_order, get_positions
 from schwab_client.reconcile import diff_positions, format_reconciliation_report
-from discord_bot.bot import TradingBot
+from discord_bot.bot import TradingBot, _chunk_message, approval_gate
 
 logger = logging.getLogger(__name__)
 
@@ -316,6 +316,8 @@ def _apply_broker_status(config: Config, order: dict, payload: dict) -> bool:
     on the same old values.
     """
     order_id = order["id"]
+    if not payload.get("status"):
+        raise ValueError("Schwab's reply has no status")  # not "still open"
     update = map_broker_status(payload)
 
     with immediate_transaction(config.db_path) as conn:
@@ -330,12 +332,13 @@ def _apply_broker_status(config: Config, order: dict, payload: dict) -> bool:
             if message:
                 queries.enqueue_ops_alert(conn, message)
 
-        wrong = names_another_order(payload, order["ticker"], order["side"])
+        wrong = names_another_order(
+            payload, order["ticker"], order["side"], order["broker_order_id"])
         if wrong:
             queries.mark_order_submit_unknown(conn, order_id, wrong)
             queries.enqueue_ops_alert(conn, (
-                f"Order #{order_id} holds Schwab id {order['broker_order_id']}, but "
-                f"{wrong}. Nothing was recorded, and {order['ticker']} is blocked. "
+                f"Order #{order_id} ({order['side']} {order['ticker']}) holds Schwab id "
+                f"{order['broker_order_id']}, but {wrong}. Nothing was recorded, and {order['ticker']} is blocked. "
                 "Use `/resolve` to give it the right id."
             ))
             return False
@@ -399,17 +402,27 @@ def _release_stranded_orders(config: Config) -> None:
             for order_id in queries.sweep_stale_pending_submits(conn)
         ]
         if stranded:
-            names = ", ".join(
+            names = ",\n".join(
                 f"#{o['id']} ({o['side']} {o['ticker']})" for o in stranded)
-            queries.enqueue_ops_alert(conn, (
+            _enqueue_long_alert(conn, (
                 f"The bot stopped before learning whether these orders were sent: {names}. "
                 "They may exist at Schwab, so those stocks are blocked. Use `/resolve`."
             ))
 
 
+def _enqueue_long_alert(conn, message: str) -> None:
+    """Save an alert that names many orders, in parts Discord will accept.
+
+    An alert over Discord's limit is refused every time, and the outbox stops
+    at the first one it cannot send, so everything behind it would wait forever.
+    """
+    for part in _chunk_message(message):
+        queries.enqueue_ops_alert(conn, part)
+
+
 def _save_ops_alert(config: Config, message: str) -> None:
     with immediate_transaction(config.db_path) as conn:
-        queries.enqueue_ops_alert(conn, message)
+        _enqueue_long_alert(conn, message)
 
 
 async def sweep_terminal_recommendations(config: Config) -> int:
@@ -430,17 +443,30 @@ async def sweep_terminal_recommendations(config: Config) -> int:
     if config.dry_run:
         return 0
 
+    # Writes wait for any approval in progress. It reads the broker's book and
+    # then the local orders, and an order settled between the two would be in
+    # neither, leaving its cost out of the ceilings.
     try:
-        await asyncio.to_thread(_release_stranded_orders, config)
+        async with approval_gate():
+            await asyncio.to_thread(_release_stranded_orders, config)
     except Exception:
         logger.exception("Sweep: could not check for orders stranded by a crash")
 
-    with get_cursor(config.db_path) as conn:
-        open_orders = queries.get_orders_by_status(conn, OPEN_ORDER_STATUSES)
+    asked = set()
+
+    def _next_order() -> dict | None:
+        # Read again each time: following a replaced order adds the new one,
+        # which may have finished too. `adopt_replacement` bounds the chain.
+        with get_cursor(config.db_path) as conn:
+            for order in queries.get_orders_by_status(conn, OPEN_ORDER_STATUSES):
+                if order["id"] not in asked:
+                    asked.add(order["id"])
+                    return order
+        return None
 
     completed = 0
     unsettled = []
-    for order in open_orders:
+    while (order := _next_order()) is not None:
         broker_order_id = order["broker_order_id"]
         if not broker_order_id:
             # A pending_submit row has no id to ask about, and calling the
@@ -458,7 +484,9 @@ async def sweep_terminal_recommendations(config: Config) -> int:
             continue
 
         try:
-            if await asyncio.to_thread(_apply_broker_status, config, order, payload):
+            async with approval_gate():
+                done = await asyncio.to_thread(_apply_broker_status, config, order, payload)
+            if done:
                 completed += 1
                 logger.info(
                     "Sweep: recommendation %s (%s) completed — broker says %s",
@@ -471,7 +499,7 @@ async def sweep_terminal_recommendations(config: Config) -> int:
             unsettled.append(order)
 
     if unsettled:
-        names = ", ".join(
+        names = ",\n".join(
             f"#{o['id']} ({o['side']} {o['ticker']}, Schwab id {o['broker_order_id']})"
             for o in unsettled)
         try:
