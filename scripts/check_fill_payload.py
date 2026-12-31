@@ -20,6 +20,7 @@ from schwab_client.auth import SchwabLoginRequired  # noqa: E402
 from schwab_client.order_payload import (  # noqa: E402
     extract_fill_time,
     extract_fills,
+    has_status,
     map_broker_status,
     untrustworthy_fill,
 )
@@ -74,7 +75,7 @@ def main(argv=None) -> int:
         # Not the message: an HTTP error quotes the URL, which names the account.
         print(f"Could not read order {order_id} ({type(exc).__name__}).")
         return 1
-    if not payload.get("status"):
+    if not has_status(payload):
         print("Schwab's reply has no status. The bot would leave this order open and report it.")
         return 1
     print(describe(payload))

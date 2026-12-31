@@ -180,8 +180,11 @@ def _schwab_order(**changes):
     _schwab_order(price=0),
     _schwab_order(price=None, orderType="LIMIT"),
     _schwab_order(status=None),
+    _schwab_order(status=["FILLED"]),
+    _schwab_order(status=" "),
 ], ids=["unreadable", "other id", "unnamed", "a sale", "other stock", "no size",
-        "zero price", "no price", "no status"])
+        "zero price", "no price", "no status",
+        "a list for a status", "a blank status"])
 async def test_adopt_refuses_an_id_schwab_does_not_confirm(db_path, answer):
     """It would decide this stock's position, or block it with no way back."""
     oid = _unresolved(db_path)

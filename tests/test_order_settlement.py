@@ -259,6 +259,9 @@ UNTRUSTED = {
     "a number too large": _payload(filled=10**400),
     "rejected, false quantity": _payload("REJECTED", False, ()),
     "rejected, a list": _payload("REJECTED", [], ()),
+    "filled, but only in part": _payload(filled=2, legs=((2, 100.0),), quantity=10),
+    "more than was ordered": _payload("CANCELED", 11, ((11, 100.0),), quantity=10),
+    "an unusable order size": _payload(quantity="x"),
     "a very long quantity": _payload(filled="9x" * 1500),
 }
 
@@ -712,19 +715,44 @@ async def test_an_outage_with_many_orders_stays_within_discords_limit(config):
         _order(config, ticker=f"T{n:02d}", broker_id=f"{n:013d}")
     with patch.object(main, "fetch_order", side_effect=RuntimeError("503")):
         await main.sweep_terminal_recommendations(config)
-    alerts = _alerts(config)
-    assert len(alerts) > 1
-    assert all(len(f"[OPS ALERT] {a}") <= 2000 for a in alerts)
-    assert all(f"T{n:02d}" in " ".join(alerts) for n in range(80))
+    alert, = _alerts(config)
+    assert len(alert) > 2000
+    sent = await _deliver_all(config)
+    assert all(len(m) <= 2000 for m in sent)
+    assert all(f"T{n:02d}" in " ".join(sent) for n in range(80))
 
 
-def test_a_long_reason_from_schwab_is_split_too(config):
+@pytest.mark.asyncio
+async def test_an_oversized_alert_does_not_hold_back_the_next(config):
+    with get_cursor(config.db_path) as conn:
+        queries.enqueue_ops_alert(conn, "x" * 5000)
+        queries.enqueue_ops_alert(conn, "the next one")
+    assert (await _deliver_all(config))[-1] == "[OPS ALERT] the next one"
+
+
+async def _deliver_all(config):
+    """What Discord receives, from a channel that enforces its size limit."""
+    from discord_bot.bot import TradingBot
+    sent = []
+
+    async def send(text):
+        assert len(text) <= 2000
+        sent.append(text)
+
+    bot = MagicMock(config=config)
+    bot._resolve_channel = AsyncMock(return_value=MagicMock(send=send))
+    bot._deliver_ops_alert = lambda *args: TradingBot._deliver_ops_alert(bot, *args)
+    await TradingBot.drain_ops_alerts(bot)
+    return sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", [[], False, " ", 0, None])
+async def test_a_replacement_with_an_unusable_id_asks_for_a_human(config, bad_id):
     order_id, _ = _order(config)
-    payload = _payload(orderLegCollection=[
-        {"instruction": "BUY", "instrument": {"symbol": "X" * 3000}}])
-    main._apply_broker_status(config, _get(config, order_id), payload)
-    assert len(_alerts(config)) > 1
-    assert all(len(a) <= 1900 for a in _alerts(config))
+    await _sweep(config, _payload("REPLACED", 0, (), replacingOrderCollection=[
+        _successor(bad_id)]))
+    assert _get(config, order_id)["status"] == "submit_unknown"
 
 
 @pytest.mark.asyncio

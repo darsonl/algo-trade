@@ -37,7 +37,7 @@ from schwab_client.orders import (
 )
 from risk.resolution import report_unknown_submissions
 from schwab_client.auth import SchwabLoginRequired
-from schwab_client.order_payload import names_another_order
+from schwab_client.order_payload import has_status, names_another_order
 from schwab_client.quotes import QuoteUnavailable, fetch_quote, marketable_sell_limit
 
 logger = logging.getLogger(__name__)
@@ -1267,7 +1267,7 @@ class TradingBot(discord.Client):
             payload, order["ticker"], order["side"], broker_order_id, strict=True)
         if wrong:
             raise ValueError(f"{broker_order_id} is not this order: {wrong}")
-        if not payload.get("status"):
+        if not has_status(payload):
             raise ValueError(f"Schwab gives no status for {broker_order_id}")
         return payload
 
@@ -1279,7 +1279,10 @@ class TradingBot(discord.Client):
         """
         try:
             channel = await self._resolve_channel()
-            await channel.send(f"[OPS ALERT] {message}")
+            # In parts: Discord refuses an oversized message every time, and
+            # the drain stops at the first alert it cannot send.
+            for part in _chunk_message(message):
+                await channel.send(f"[OPS ALERT] {part}")
         except Exception as exc:
             logger.error("Failed to send ops alert: %s", exc)
             await asyncio.to_thread(

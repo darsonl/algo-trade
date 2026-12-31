@@ -163,6 +163,12 @@ def _positive(value) -> float | None:
     return number if 0 < number < math.inf else None
 
 
+def has_status(payload: dict) -> bool:
+    """Whether Schwab named a status, known to us or not."""
+    status = payload.get("status")
+    return isinstance(status, str) and bool(status.strip())
+
+
 def _is_zero(value) -> bool:
     """A reported zero, as opposed to a missing or malformed value."""
     return not isinstance(value, bool) and value in (0, "0", "0.0")
@@ -237,6 +243,15 @@ def untrustworthy_fill(status: str, payload: dict) -> str | None:
     if status == "filled" and shares == 0:
         return "it is reported as filled, with a filled quantity of zero"
 
+    if payload.get("quantity") is not None:
+        ordered = _positive(payload["quantity"])
+        if ordered is None:
+            return "the order's own quantity is unusable"
+        if shares - ordered > _FILL_QUANTITY_TOLERANCE:
+            return f"{shares:g} shares filled of an order for {ordered:g}"
+        if status == "filled" and ordered - shares > _FILL_QUANTITY_TOLERANCE:
+            return f"it is reported as filled, with {shares:g} of {ordered:g} shares"
+
     legs = _execution_legs(payload)
     if shares > 0 and not legs:
         return f"{shares:g} shares reported with no execution prices to value them"
@@ -296,7 +311,10 @@ def extract_replacement(payload: dict) -> tuple[Replacement | None, str | None]:
         return None, "replacing order entry is not an object"
 
     successor_id = successor.get("orderId")
-    if successor_id in (None, ""):
+    if isinstance(successor_id, bool) or not isinstance(successor_id, (int, str)):
+        successor_id = ""
+    successor_id = str(successor_id).strip()
+    if successor_id in ("", "0"):
         return None, "replacing order has no orderId"
 
     quantity, limit_price, problem = order_terms(successor)
@@ -310,7 +328,7 @@ def extract_replacement(payload: dict) -> tuple[Replacement | None, str | None]:
 
     return (
         Replacement(
-            successor_id=str(successor_id),
+            successor_id=successor_id,
             symbol=symbol,
             side=side,
             quantity=quantity,
