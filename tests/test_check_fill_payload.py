@@ -63,5 +63,11 @@ def test_a_failed_read_exits_1_without_naming_the_account(capsys, error, expecte
 
 def test_a_reply_that_cannot_be_read_is_reported(capsys):
     code, out = _run(capsys, return_value=_payload(filledQuantity="lots"))
+    assert code == 0
+    assert "unreadable" in out and "record nothing" in out
+
+
+def test_a_reply_without_a_status_is_reported(capsys):
+    code, out = _run(capsys, return_value={"orderId": 1})
     assert code == 1
-    assert "could not be understood" in out
+    assert "no status" in out

@@ -178,7 +178,10 @@ def _schwab_order(**changes):
         {"instruction": "BUY", "instrument": {"symbol": "MSFT"}}]),
     _schwab_order(quantity=0),
     _schwab_order(price=0),
-], ids=["unreadable", "other id", "unnamed", "a sale", "other stock", "no size", "no price"])
+    _schwab_order(price=None, orderType="LIMIT"),
+    _schwab_order(status=None),
+], ids=["unreadable", "other id", "unnamed", "a sale", "other stock", "no size",
+        "zero price", "no price", "no status"])
 async def test_adopt_refuses_an_id_schwab_does_not_confirm(db_path, answer):
     """It would decide this stock's position, or block it with no way back."""
     oid = _unresolved(db_path)
@@ -193,6 +196,26 @@ async def test_adopt_refuses_an_id_schwab_does_not_confirm(db_path, answer):
     with get_cursor(db_path) as conn:
         assert get_order(conn, oid)["status"] == "submit_unknown"
         assert get_resolution_events(conn, oid) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolution", ["adopt", "confirmed_absent"])
+async def test_a_resolution_waits_for_an_approval_in_progress(db_path, resolution):
+    """The approval has read Schwab's book and still counts on this row."""
+    import asyncio
+    from discord_bot.bot import approval_gate
+    oid = _unresolved(db_path)
+    with patch("discord_bot.bot.fetch_order", return_value=_schwab_order()):
+        async with approval_gate():
+            task = asyncio.create_task(_bot(_config(db_path))._resolve_command(
+                _interaction(), order_id=oid, resolution=resolution, evidence="e",
+                broker_order_id="BRK7"))
+            await asyncio.sleep(0.2)
+            with get_cursor(db_path) as conn:
+                assert get_order(conn, oid)["status"] == "submit_unknown"
+        await task
+    with get_cursor(db_path) as conn:
+        assert get_order(conn, oid)["status"] != "submit_unknown"
 
 
 @pytest.mark.asyncio

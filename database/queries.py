@@ -1304,9 +1304,9 @@ def resolve_order_manually(
             raise ValueError("adopt requires the broker order id to attach")
         shares, limit_price = order["requested_shares"], order["limit_price"]
         if payload is not None:
-            shares, limit_price = order_terms(payload)
-            if shares is None or (limit_price is None and payload.get("price") is not None):
-                raise ValueError("Schwab does not give a usable quantity and price for it")
+            shares, limit_price, problem = order_terms(payload)
+            if problem:
+                raise ValueError(f"{broker_order_id} cannot be adopted: {problem}")
         # Deliberately does NOT touch fills_observed: adopting says where the
         # order is, not what it filled, so the full commitment stands until
         # someone actually reads fill data.
@@ -1438,6 +1438,12 @@ def adopt_replacement(conn, order_id: int, payload: dict, max_depth: int = 10) -
         return None
     if replacement.successor_id in chain:
         _unresolved(f"successor {replacement.successor_id} already appears in this chain")
+        return None
+    held = conn.execute(
+        "SELECT id FROM orders WHERE broker_order_id = ?", (replacement.successor_id,)
+    ).fetchone()
+    if held is not None:
+        _unresolved(f"successor {replacement.successor_id} is already order #{held['id']}")
         return None
 
     # Predecessor first: its fills really happened and must survive the transition.

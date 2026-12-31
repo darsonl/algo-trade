@@ -158,14 +158,28 @@ def _positive(value) -> float | None:
         return None
     try:
         number = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     return number if 0 < number < math.inf else None
 
 
-def order_terms(payload: dict) -> tuple[float | None, float | None]:
-    """An order's (quantity, limit price). None for either that is unusable."""
-    return _positive(payload.get("quantity")), _positive(payload.get("price"))
+def _is_zero(value) -> bool:
+    """A reported zero, as opposed to a missing or malformed value."""
+    return not isinstance(value, bool) and value in (0, "0", "0.0")
+
+
+def order_terms(payload: dict) -> tuple[float | None, float | None, str | None]:
+    """An order's (quantity, limit price, problem).
+
+    Only an order Schwab calls a market order may lack a price. Any other
+    would be reserved at an old quote, which can be less than it costs.
+    """
+    quantity, price = _positive(payload.get("quantity")), _positive(payload.get("price"))
+    if quantity is None:
+        return None, None, "it reports no usable quantity"
+    if price is None and str(payload.get("orderType", "")).upper() != "MARKET":
+        return quantity, None, "it reports no usable limit price"
+    return quantity, price, None
 
 
 def _execution_legs(payload: dict) -> list[dict]:
@@ -217,23 +231,24 @@ def untrustworthy_fill(status: str, payload: dict) -> str | None:
     reported = payload.get("filledQuantity")
     if reported in (None, ""):
         return "the payload reports no filledQuantity"
-    # `== 0` admits False, and "0" is a zero too.
-    is_zero = not isinstance(reported, bool) and reported in (0, "0", "0.0")
-    shares = 0.0 if is_zero else _positive(reported)
+    shares = 0.0 if _is_zero(reported) else _positive(reported)
     if shares is None:
-        return f"the filled quantity is {reported!r}"
-    if status == "filled" and is_zero:
+        return f"the filled quantity is {str(reported)[:40]!r}"
+    if status == "filled" and shares == 0:
         return "it is reported as filled, with a filled quantity of zero"
 
     legs = _execution_legs(payload)
     if shares > 0 and not legs:
         return f"{shares:g} shares reported with no execution prices to value them"
-    executed = 0.0
+    executed = notional = 0.0
     for leg in legs:
         quantity, price = _positive(leg.get("quantity")), _positive(leg.get("price"))
-        if quantity is None or price is None or not math.isfinite(quantity * price):
+        if quantity is None or price is None:
             return "an execution has no usable quantity or price"
         executed += quantity
+        notional += quantity * price
+    if not math.isfinite(notional):
+        return "the executions add up to an impossible amount"
     if abs(executed - shares) > _FILL_QUANTITY_TOLERANCE:
         return f"the executions add up to {executed:g} shares, not the {shares:g} filled"
     return None
@@ -284,12 +299,9 @@ def extract_replacement(payload: dict) -> tuple[Replacement | None, str | None]:
     if successor_id in (None, ""):
         return None, "replacing order has no orderId"
 
-    quantity, limit_price = order_terms(successor)
-    if quantity is None:
-        return None, "replacing order reports no quantity"
-    if limit_price is None and successor.get("price") not in (None, ""):
-        # A zero limit would reserve nothing for an order that costs money.
-        return None, f"replacing order has an unusable price ({successor['price']!r})"
+    quantity, limit_price, problem = order_terms(successor)
+    if problem:
+        return None, f"replacing order cannot be used: {problem}"
 
     symbol = _symbol(successor)
     side = _side(successor)
@@ -326,10 +338,11 @@ def map_broker_status(payload: dict) -> OrderStatusUpdate:
     """
     broker_status = payload.get("status")
 
+    filled = payload.get("filledQuantity")
     if broker_status == "REJECTED" and (
-            payload.get("filledQuantity") or _execution_legs(payload)):
+            _execution_legs(payload) or not (filled in (None, "") or _is_zero(filled))):
         # A refused order releases all its capital, so one that also reports
-        # fills is not treated as refused.
+        # fills, or something unreadable, is not treated as refused.
         return OrderStatusUpdate(status="cancelled", terminal=True)
 
     if broker_status in SWEEP_TERMINAL_BROKER_STATUSES:

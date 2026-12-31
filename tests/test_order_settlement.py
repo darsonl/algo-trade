@@ -255,6 +255,11 @@ UNTRUSTED = {
     "true for a quantity": _payload(filled=True, legs=((True, 100.0),)),
     "a negative execution": _payload(legs=((11, 100.0), (-1, 200.0))),
     "an infinite total": _payload(legs=((10, 1e308),)),
+    "a total that overflows": _payload(filled=2, legs=((1, 1e308), (1, 1e308))),
+    "a number too large": _payload(filled=10**400),
+    "rejected, false quantity": _payload("REJECTED", False, ()),
+    "rejected, a list": _payload("REJECTED", [], ()),
+    "a very long quantity": _payload(filled="9x" * 1500),
 }
 
 
@@ -275,6 +280,7 @@ async def test_untrusted_fills_record_nothing_and_alert(config, side, payload):
     assert _rec_status(config, rec_id) == "completed"
     alert, = _alerts(config)
     assert "B1" in alert and "AAPL" in alert
+    assert len(alert) < 1900
 
 
 @pytest.mark.parametrize("legs, trusted", [
@@ -605,13 +611,32 @@ async def test_a_chain_that_finished_is_recorded_in_one_scan(config):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terms", [
-    {"price": 0}, {"price": -1}, {"price": "x"}, {"quantity": "x"}, {"quantity": 0}])
+    {"price": 0}, {"price": -1}, {"price": "x"}, {"price": None},
+    {"price": None, "orderType": "LIMIT"}, {"quantity": "x"}, {"quantity": 0}])
 async def test_a_replacement_with_unusable_terms_asks_for_a_human(config, terms):
     order_id, _ = _order(config)
     await _sweep(config, _payload("REPLACED", 0, (), replacingOrderCollection=[
         {**_successor(), **terms}]))
     assert _get(config, order_id)["status"] == "submit_unknown"
     assert len(_rows(config, "SELECT * FROM orders")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_market_replacement_needs_no_price(config):
+    _order(config)
+    await _sweep(config, _payload("REPLACED", 0, (), replacingOrderCollection=[
+        {**_successor(), "price": None, "orderType": "MARKET"}]))
+    new = _rows(config, "SELECT * FROM orders ORDER BY id")[1]
+    assert (new["order_type"], new["limit_price"]) == ("market", None)
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_another_order_already_holds_asks_for_a_human(config):
+    order_id, _ = _order(config)
+    _order(config, ticker="MSFT", broker_id="B2")
+    await _sweep(config, _payload("REPLACED", 0, (), replacingOrderCollection=[_successor("B2")]))
+    assert _get(config, order_id)["status"] == "submit_unknown"
+    assert "already order" in _alerts(config)[0]
 
 
 def _replaced_by_unknown(config):
@@ -691,6 +716,44 @@ async def test_an_outage_with_many_orders_stays_within_discords_limit(config):
     assert len(alerts) > 1
     assert all(len(f"[OPS ALERT] {a}") <= 2000 for a in alerts)
     assert all(f"T{n:02d}" in " ".join(alerts) for n in range(80))
+
+
+def test_a_long_reason_from_schwab_is_split_too(config):
+    order_id, _ = _order(config)
+    payload = _payload(orderLegCollection=[
+        {"instruction": "BUY", "instrument": {"symbol": "X" * 3000}}])
+    main._apply_broker_status(config, _get(config, order_id), payload)
+    assert len(_alerts(config)) > 1
+    assert all(len(a) <= 1900 for a in _alerts(config))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("dry_run, allowed", [(True, True), (True, False), (False, False)])
+async def test_the_approval_gate_is_free_before_discord_is_answered(
+        config, side, dry_run, allowed):
+    """A scan waits for the gate, so a slow reply must not hold it."""
+    from discord_bot import bot as module
+    config.dry_run = dry_run
+    view = (module.ApproveRejectView(1, "AAPL", 100.0, config) if side == "buy"
+            else module.SellApproveRejectView(1, "AAPL", 5, 100.0, config))
+    held = []
+
+    async def send(*args, **kwargs):
+        held.append(module.approval_gate().locked())
+
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = send
+    decision = MagicMock(allowed=allowed, shares=5, limit_price=100.0)
+    with patch.object(module, "check_authorization", return_value=None), \
+         patch.object(module, "fetch_quote"), \
+         patch.object(module, "collect_broker_snapshot"), \
+         patch.object(module, "guard_snapshot"), \
+         patch.object(view, "_trade_request"), \
+         patch.object(view, "_reserve", return_value=(decision, None)):
+        await view.approve.callback.callback(view, interaction, MagicMock())
+    assert held == [False]
 
 
 @pytest.mark.asyncio

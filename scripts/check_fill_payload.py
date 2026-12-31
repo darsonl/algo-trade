@@ -30,13 +30,20 @@ def describe(payload: dict) -> str:
     """The lines to compare with the Schwab app."""
     update = map_broker_status(payload)
     replaced = payload.get("status") == "REPLACED"
-    shares, notional = extract_fills(payload)
+    finished = update.terminal or replaced
+    problem = untrustworthy_fill(update.status if update.terminal else "cancelled", payload)
+    try:
+        shares, notional = extract_fills(payload)
+        filled = f"{shares:g}"
+        average = f"${notional / shares:.4f}" if shares > 0 and notional > 0 else "none"
+    except (TypeError, ValueError, OverflowError):
+        filled = average = "unreadable"
     filled_at = extract_fill_time(payload)
 
     lines = [
         f"Status:         {payload.get('status')}",
-        f"Filled shares:  {shares:g}",
-        f"Average price:  {f'${notional / shares:.4f}' if shares > 0 and notional > 0 else 'none'}",
+        f"Filled shares:  {filled}",
+        f"Average price:  {average}",
     ]
     if filled_at is not None:
         lines.append(f"First fill:     {filled_at:%Y-%m-%d %H:%M:%S} UTC "
@@ -44,11 +51,10 @@ def describe(payload: dict) -> str:
     else:
         lines.append("First fill:     not found; the bot would use its fallback dates")
 
-    if not update.terminal and not replaced:
+    if not finished:
         lines.append("Trusted:        not judged, because the order is still open")
         return "\n".join(lines)
-    problem = untrustworthy_fill(update.status if update.terminal else "cancelled", payload)
-    lines.append(f"Trusted:        {'no: ' + problem if problem else 'yes'}")
+    lines.append(f"Trusted:        {'no: ' + problem + '. The bot would record nothing and alert you' if problem else 'yes'}")
     if replaced:
         lines.append(f"Replaced by:    {update.successor_id or 'not identified: ' + update.reason}")
     return "\n".join(lines)
@@ -68,12 +74,10 @@ def main(argv=None) -> int:
         # Not the message: an HTTP error quotes the URL, which names the account.
         print(f"Could not read order {order_id} ({type(exc).__name__}).")
         return 1
-    try:
-        print(describe(payload))
-    except (TypeError, ValueError) as exc:
-        print(f"Schwab's reply could not be understood ({type(exc).__name__}). "
-              "The bot would leave this order open and report it.")
+    if not payload.get("status"):
+        print("Schwab's reply has no status. The bot would leave this order open and report it.")
         return 1
+    print(describe(payload))
     return 0
 
 

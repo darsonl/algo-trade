@@ -306,6 +306,16 @@ def _untrusted_fills_alert(order: dict, reason: str) -> str:
     )
 
 
+def _enqueue_alert(conn, message: str) -> None:
+    """Save an alert in parts Discord will accept.
+
+    An alert over Discord's limit is refused every time, and the outbox stops
+    at the first one it cannot send, so everything behind it would wait forever.
+    """
+    for part in _chunk_message(message):
+        queries.enqueue_ops_alert(conn, part)
+
+
 def _apply_broker_status(config: Config, order: dict, payload: dict) -> bool:
     """Write one order's broker verdict. True if it completed a recommendation.
 
@@ -330,13 +340,13 @@ def _apply_broker_status(config: Config, order: dict, payload: dict) -> bool:
             message = queries.settle_finished_order(
                 conn, order_id, extract_fill_time(payload))
             if message:
-                queries.enqueue_ops_alert(conn, message)
+                _enqueue_alert(conn, message)
 
         wrong = names_another_order(
             payload, order["ticker"], order["side"], order["broker_order_id"])
         if wrong:
             queries.mark_order_submit_unknown(conn, order_id, wrong)
-            queries.enqueue_ops_alert(conn, (
+            _enqueue_alert(conn, (
                 f"Order #{order_id} ({order['side']} {order['ticker']}) holds Schwab id "
                 f"{order['broker_order_id']}, but {wrong}. Nothing was recorded, and {order['ticker']} is blocked. "
                 "Use `/resolve` to give it the right id."
@@ -351,18 +361,18 @@ def _apply_broker_status(config: Config, order: dict, payload: dict) -> bool:
             queries.adopt_replacement(conn, order_id, payload)
             old = queries.get_order(conn, order_id)
             if old["status"] == "submit_unknown":
-                queries.enqueue_ops_alert(
+                _enqueue_alert(
                     conn, _unfollowed_replacement_alert(order, old["failure_reason"]))
             elif old["fills_observed"]:
                 _settle()
             else:
-                queries.enqueue_ops_alert(
+                _enqueue_alert(
                     conn, _untrusted_fills_alert(order, old["failure_reason"]))
             return False
 
         if update.status == "submit_unknown":
             queries.mark_order_submit_unknown(conn, order_id, update.reason or "")
-            queries.enqueue_ops_alert(
+            _enqueue_alert(
                 conn, _unfollowed_replacement_alert(order, update.reason))
             return False
 
@@ -380,7 +390,7 @@ def _apply_broker_status(config: Config, order: dict, payload: dict) -> bool:
             queries.mark_order_terminal_unobserved(
                 conn, order_id, update.status, f"terminal, fills unusable: {unusable}"
             )
-            queries.enqueue_ops_alert(conn, _untrusted_fills_alert(order, unusable))
+            _enqueue_alert(conn, _untrusted_fills_alert(order, unusable))
         else:
             filled_shares, filled_notional = extract_fills(payload)
             queries.observe_fills(
@@ -404,25 +414,15 @@ def _release_stranded_orders(config: Config) -> None:
         if stranded:
             names = ",\n".join(
                 f"#{o['id']} ({o['side']} {o['ticker']})" for o in stranded)
-            _enqueue_long_alert(conn, (
+            _enqueue_alert(conn, (
                 f"The bot stopped before learning whether these orders were sent: {names}. "
                 "They may exist at Schwab, so those stocks are blocked. Use `/resolve`."
             ))
 
 
-def _enqueue_long_alert(conn, message: str) -> None:
-    """Save an alert that names many orders, in parts Discord will accept.
-
-    An alert over Discord's limit is refused every time, and the outbox stops
-    at the first one it cannot send, so everything behind it would wait forever.
-    """
-    for part in _chunk_message(message):
-        queries.enqueue_ops_alert(conn, part)
-
-
 def _save_ops_alert(config: Config, message: str) -> None:
     with immediate_transaction(config.db_path) as conn:
-        _enqueue_long_alert(conn, message)
+        _enqueue_alert(conn, message)
 
 
 async def sweep_terminal_recommendations(config: Config) -> int:
