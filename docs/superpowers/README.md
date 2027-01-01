@@ -2,7 +2,7 @@
 
 ## Start here
 
-**The newest handoff is the only one with current status: [`HANDOFF-2026-12-26.md`](HANDOFF-2026-12-26.md).**
+**The newest handoff is the only one with current status: [`HANDOFF-2027-01-01.md`](HANDOFF-2027-01-01.md).**
 
 Every other handoff has been superseded *for status* and its "current state" block is stale by
 construction. They are kept because each one is still the reference for specific reasoning that was
@@ -28,7 +28,8 @@ Read top-down: newest first.
 
 | File | Still the reference for |
 |---|---|
-| [`HANDOFF-2026-12-26.md`](HANDOFF-2026-12-26.md) | **CURRENT STATUS.** #71 the analyst loses its veto over stocks: what is easy to forget about that result, **what must not change during the 16-week sample**, the Codex findings left alone, and the ideas from the TradingAgents comparison |
+| [`HANDOFF-2027-01-01.md`](HANDOFF-2027-01-01.md) | **CURRENT STATUS.** The trailing stop (#72, #75, #76): the dry-run check in progress, **why a pretend holding must be a stock the bot never scans**, and what #76 left alone |
+| [`HANDOFF-2026-12-26.md`](HANDOFF-2026-12-26.md) | #71 the analyst loses its veto over stocks: what is easy to forget about that result, **what must not change during the 16-week sample**, the Codex findings left alone, and the ideas from the TradingAgents comparison |
 | [`HANDOFF-2026-12-13.md`](HANDOFF-2026-12-13.md) | #70 the Claude route on `claude-opus-5-5` and the fallback chain as a loop: **why a cut-off reply parsed as complete**, why `stop_reason` is an allowlist; **the two prompt fixes, with their patches** (live since #71; backwards P/E label, days to earnings) |
 | [`HANDOFF-2026-10-26.md`](HANDOFF-2026-10-26.md) | The #69 watch item resolved (60 s is not too tight, no lost scan since 10-12), **the 10-16/10-19 paid spend traced to Gemini 503 outages rather than timeouts**, and the 10-26 alternating-provider timeout pattern |
 | [`HANDOFF-2026-10-15.md`](HANDOFF-2026-10-15.md) | #69's rationale: **a slow 200 OK is invisible to retries and the breaker**, the 10-12 lost ETF scan measured from the log, and #67 verified over 9 sessions |

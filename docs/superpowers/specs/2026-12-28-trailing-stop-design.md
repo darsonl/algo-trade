@@ -1,7 +1,7 @@
 # 20% Trailing Stop
 
 *   **Author:** Trading Bot Dev
-*   **Status:** Proposed. Revised after two reviews, last on 2026-12-29. No open questions.
+*   **Status:** Built: part 1 in #72, part 2 in #75, part 3 in #76 (2027-01-01). Not yet used with real orders.
 *   **Date:** 2026-12-28
 *   **Related design:** [Paper comparison and history test](2026-12-28-paper-comparison-design.md), split from this document on 2026-12-28
 
