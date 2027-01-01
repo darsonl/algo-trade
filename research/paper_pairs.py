@@ -42,6 +42,9 @@ MAX_CLOSE_CHANGE = 0.05
 # may be a split Yahoo has not listed yet. A real move is only saved later.
 MAX_DAILY_MOVE = 0.15
 TIME_BUDGET_S = 120.0
+# A sale can wait this long for the later closes that settle a doubtful one, so
+# each summary lists sales from this many days before the start of last month.
+LATE_SALE_DAYS = 14
 ALERT_PREFIX = "Paper comparison, "
 
 NO_PRICE = "no usable price"
@@ -368,6 +371,7 @@ class Summary:
     ended: int
     stopped: int
     not_followed: Counter
+    sales_since: date
     groups: list = field(default_factory=list)       # (ended, stop_pct, [Replay])
     recent_sales: list = field(default_factory=list)
     short: list = field(default_factory=list)        # ended before a full year
@@ -403,18 +407,20 @@ def summarise(pairs: list[PairView], skipped: list, today: date) -> Summary:
         if p.counted:
             groups.setdefault((not p.ended, p.stop_pct), []).append(p.replay)
     counted = [p for p in pairs if p.counted]
-    # From the 1st: a sale on the day of the last summary was not known to it.
     last_month = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
+    sales_since = last_month - timedelta(days=LATE_SALE_DAYS)
     return Summary(
         open=sum(not p.ended for p in pairs), ended=sum(p.ended for p in pairs),
         stopped=sum(p.replay.sold_on is not None for p in counted),
         not_followed=Counter(why for _, _, why in skipped),
+        sales_since=sales_since,
         groups=[(not unfinished, pct, replays)
                 for (unfinished, pct), replays in sorted(groups.items())],
         recent_sales=[p for p in counted if p.replay.sold_on
-                      and p.replay.sold_on >= last_month],
-        short=[p for p in pairs if p.ended
-               and not _has_full_year(p.purchase_date, p.last_session)],
+                      and p.replay.sold_on >= sales_since],
+        # By the last close, not the last row: the final days may have had none.
+        short=[p for p in counted if p.ended
+               and not _has_full_year(p.purchase_date, p.replay.last_date)],
         no_recent=[p for p in pairs if not p.ended
                    and (p.last_session or p.purchase_date)
                    < today - timedelta(days=NO_RECENT_DAYS)],
@@ -450,14 +456,14 @@ def summary_lines(s: Summary) -> list[str]:
     for group in s.groups:
         out += _group_lines(*group)
     if s.recent_sales:
-        out.append("Sold by the stop since the start of last month:")
+        out.append(f"Sold by the stop since {s.sales_since}:")
         for p in s.recent_sales:
             r = p.replay
             out.append(f"  {p.ticker}: ${r.sale_price:.2f} on {r.sold_on}, "
                        f"{(r.last_close / r.sale_price - 1) * 100:+.1f}% since")
     for title, pairs in (
             ("Ended without a full year of prices (counted at the last one)",
-             [p for p in s.short if p.counted]),
+             s.short),
             ("No recent prices", s.no_recent),
             ("Price problem (not in the averages)", s.problems),
             ("No saved price (not in the averages)", s.no_result)):

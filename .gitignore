@@ -41,3 +41,7 @@ sp500_top_cache.json
 snapshots/
 project_size.json
 logs/
+
+# Prices for scripts/stop_history_test.py
+stop_history_prices.pkl
+stop_history_prices.part

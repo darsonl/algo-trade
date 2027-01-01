@@ -125,6 +125,7 @@ python main.py
 | `research/analyst_rule.py` | Scores the preregistered analyst rule (BUY vs stopped, 1w vs SPY); one look at 16 weeks; `due_alert` for the scan |
 | `research/info_archive.py` | Saves every `.info` sheet the S&P 500 ranking downloads (~500) to `snapshots/*.jsonl.gz`, one file per ranking refresh. Write-only, never raises |
 | `research/paper_pairs.py` | The paper comparison: starts a pair per followed stock post, saves converted prices, replays both sides with and without the stop, monthly summary. `run_paper_step` runs after each stock scan |
+| `research/stop_history.py` | The stop on past prices: monthly purchases since 2007 of today's S&P 500 stocks that passed the technical filter, replayed by `replay_pair`. Pure |
 | `project_size.py` | Project-folder size report, posted by the first scan of each session through `bot.send_status` |
 | `analyst/news.py` | 5 headlines per ticker through a provider chain — **Finnhub → Alpha Vantage → yfinance**, first non-empty wins. `redact_secret` + `NewsProviderUnavailable` + a per-provider day breaker |
 | `discord_bot/bot.py` | `TradingBot` (discord.Client), slash commands, Approve/Reject buttons |
@@ -511,18 +512,21 @@ Analyst rule: `.venv/Scripts/python.exe scripts/analyst_rule_report.py` — read
 
 Paper comparison: `.venv/Scripts/python.exe scripts/paper_report.py` (`--since`, `--db`) — read-only; what the trailing stop saved or cost on paper, every pair, and why a post was not followed.
 
+Stop on past prices: `.venv/Scripts/python.exe scripts/stop_history_test.py` (`--refresh`) — about two minutes the first time, then reuses `stop_history_prices.pkl` (~30 MB, gitignored). Never opens the database and writes no file the bot reads. It builds its own calendar from 2006, because the bot's starts 20 years before today. **Today's list is survivorship-biased**, and it tests only the configured percentage on purpose: comparing levels would pick whichever fitted the past.
+
 Funnel report: `.venv/Scripts/python.exe scripts/shadow_report.py` — read-only, every statement a SELECT, safe against the live database while the bot runs.
 
 Pre-flight helper: `.venv/Scripts/python.exe scripts/check_ops_ids.py` reports the operator allowlist and the current kill-switch state, exiting non-zero if nobody is authorized. An empty or all-malformed `OPS_USER_IDS` locks you out of `/halt` **quietly**, which is why it is worth checking before startup.
 
 ### Test Suite
 
-2193 tests as of 2027-01-01. Run with `.venv/Scripts/python.exe -m pytest -q` (~35s). Without a `.env` (a fresh worktree), 7 scan tests fail on `openai.OpenAIError` unless the four dummy analyst keys from `.github/workflows/ci.yml` are exported — an environment gap, not a regression.
+2218 tests as of 2027-01-01. Run with `.venv/Scripts/python.exe -m pytest -q` (~35s). Without a `.env` (a fresh worktree), 7 scan tests fail on `openai.OpenAIError` unless the four dummy analyst keys from `.github/workflows/ci.yml` are exported — an environment gap, not a regression.
 
 **When auditing whether a test is needed** (done 2026-09-15): identical test *bodies* were twice NOT duplicates — a module-local helper of the same name exercised a different gate, and `@patch` decorators carried the difference. Prove a test is load-bearing by mutating the input its name claims (flip HOLD→SELL) rather than by comparing text. And check that a mutant is *valid* before counting a kill: a mutation referencing a name not in scope fails every test with `NameError`, which proves nothing. `test_execution_mode.py::test_a_valid_dry_run_config_passes_validation` is the single positive control for every retired-setting refusal; do not re-add per-feature copies. A test that waits a fixed time for work on another THREAD is a flake (the `/halt` test did, on CI 3.11); wait for the event instead. **To stop a `@_retry` sleeping for real, patch `fn.retry.sleep`** — the wait strategy is bound at import time, so `patch("module.wait_exponential")` and even a global `time.sleep` patch are no-ops that look right while the suite still sleeps (this cost 4 s in one test before it was caught by `--durations`). Key test files:
 - `test_info_archive.py` / `test_project_size.py` — the `.info` archive (every sheet, never overwrites, a failure changes nothing) and the once-a-session size report (24 tests)
 - `test_stop_check.py` / `test_trailing_stop.py` / `test_daily_prices.py` — the trailing stop: every row of the situation table and which wins, a click during the download, a failed post retried, its place in the scan; the rule's edges; the loader's calendar, today's split and unusable data (90 tests)
-- `test_paper_pairs.py` / `test_paper_report.py` / `test_paper_isolation.py` — the paper comparison: sales, missing prices, splits and dividends by hand, how pairs start and end, the queue, the summary, and that it touches no trading table and no scan lock (65 tests)
+- `test_paper_pairs.py` / `test_paper_report.py` / `test_paper_isolation.py` — the paper comparison: sales, missing prices, splits and dividends by hand, how pairs start and end, the queue, the summary, and that it touches no trading table and no scan lock (66 tests)
+- `test_stop_history.py` — the stop on past prices: purchases judged only on earlier closes, one open pair per stock, late listings in a batch, the report by hand, the download cache (24 tests)
 - `test_sell_path_repairs.py` — Part 1 of the trailing-stop design: dry-run approvals complete or undo as one transaction, buttons survive a refused order, alerts are replaced and limited to one per session, Reject is authorized and silences one rule (55 tests)
 - `test_order_settlement.py` / `test_check_fill_payload.py` — Part 3: what a finished order records, driven through the real sweep: full, partial, empty and untrusted fills, replaced orders, dates, once per order, a failure at each step undoing every step, the alerts (156 tests). `tests/ledger_helpers.py` writes a bare position or trade for tests that start from one; production has no such function
 - `test_correct_position.py` — `scripts/correct_position.py`: preview equals apply, every refusal, default basis date, the withdrawn alert (40 tests)
