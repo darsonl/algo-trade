@@ -19,12 +19,14 @@ import yfinance as yf
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import Config  # noqa: E402
-from market_time import last_completed_session  # noqa: E402
+from market_time import last_completed_session, market_session_date  # noqa: E402
 from research import stop_history  # noqa: E402
 from screener.universe import _fetch_sp500_from_wikipedia  # noqa: E402
 
 PRICE_FILE = Path(__file__).resolve().parent.parent / "stop_history_prices.pkl"
 BATCH = 50
+# A refresh that reads less than this share of the list keeps the old file.
+ENOUGH = 0.9
 COLUMNS = ["Open", "Close", "Adj Close", "Dividends"]
 
 
@@ -46,13 +48,18 @@ def calendar_sessions(through: date) -> list[date]:
         calendar.first_session, pd.Timestamp(through))]
 
 
-def readable(batch: pd.DataFrame, ticker: str) -> pd.DataFrame | None:
-    """One stock from a batch, or None. Blank rows are days it was not trading."""
+def readable(batch: pd.DataFrame, ticker: str, through: date) -> pd.DataFrame | None:
+    """One stock from a batch, or None. Blank rows are days it was not trading.
+
+    Prices that stop before `through` are refused: a purchase would be reported
+    as held for a year with its last known price.
+    """
     try:
         prices = batch[ticker][COLUMNS].dropna(how="all")
     except KeyError:
         return None
-    if prices["Close"].notna().sum() == 0:
+    last = prices["Close"].last_valid_index()
+    if last is None or last.date() < through:
         return None
     prices = prices.fillna({"Dividends": 0.0})
     prices.index = [ts.date() for ts in prices.index]
@@ -73,7 +80,7 @@ def download(tickers: list[str], through: date) -> dict[str, pd.DataFrame]:
             print(f"  failed: {type(exc).__name__}", file=sys.stderr)
             continue
         for ticker in part:
-            prices = None if batch is None else readable(batch, ticker)
+            prices = None if batch is None else readable(batch, ticker, through)
             if prices is not None:
                 out[ticker] = prices
     return out
@@ -88,10 +95,14 @@ def load_prices(path: Path, refresh: bool) -> dict:
         tickers = fetch_tickers()
         if not tickers:
             raise RuntimeError("the S&P 500 list is empty")
-        data = {"through": last_completed_session(), "tickers": tickers, "prices": {}}
+        data = {"through": last_completed_session(), "listed": market_session_date(),
+                "tickers": tickers, "prices": {}}
     missing = [t for t in data["tickers"] if t not in data["prices"]]
     if missing:
         found = download(missing, data["through"])
+        if refresh and path.exists() and len(found) < ENOUGH * len(missing):
+            raise RuntimeError(f"only {len(found)} of {len(missing)} stocks could be read, "
+                               "so the saved file was kept")
         if found:
             data["prices"].update(found)
             # Replaced in one go: an interrupted write must not leave half a file.
@@ -106,6 +117,7 @@ def main(argv=None) -> int:
     ap.add_argument("--refresh", action="store_true", help="download everything again")
     args = ap.parse_args(argv)
     config = Config()
+    config._validate_trailing_stop()
     try:
         data = load_prices(PRICE_FILE, args.refresh)
     except Exception as exc:
@@ -119,7 +131,7 @@ def main(argv=None) -> int:
     for ticker, prices in sorted(data["prices"].items()):
         purchases += stop_history.replay_stock(ticker, prices, sessions, config)
     unreadable = [t for t in data["tickers"] if t not in data["prices"]]
-    print(f"Prices to {data['through']}, for the S&P 500 list of the day they were downloaded.\n")
+    print(f"Prices to {data['through']}. S&P 500 list of {data['listed']}.\n")
     print("\n".join(stop_history.summarise(purchases, unreadable, config)))
     return 0
 

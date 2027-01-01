@@ -48,10 +48,11 @@ def test_a_stop_that_cost_money_says_cost():
     assert "the stop cost $100.00" in text(view(r=worse))
 
 
-def test_sales_are_listed_from_the_first_of_last_month():
-    # A sale on the day of the last summary was not yet known when it was sent.
-    assert "AAA: $80" in text(view(r=replace(SOLD, sold_on=date(2027, 8, 1))))
-    assert "AAA: $80" not in text(view(r=replace(SOLD, sold_on=date(2027, 7, 31))))
+def test_sales_are_listed_from_two_weeks_before_last_month():
+    # A sale after a sudden fall is only saved about a week later, so the last
+    # summary may not have known of one at the end of the month before.
+    assert "AAA: $80" in text(view(r=replace(SOLD, sold_on=date(2027, 7, 18))))
+    assert "AAA: $80" not in text(view(r=replace(SOLD, sold_on=date(2027, 7, 17))))
 
 
 def test_open_and_ended_pairs_and_different_percentages_are_never_averaged_together():
@@ -68,9 +69,14 @@ def test_a_price_problem_keeps_a_pair_out_of_the_averages_but_not_the_report():
 
 
 def test_a_stock_that_stopped_trading_is_averaged_and_named():
-    out = text(view("GONE", HELD, last=date(2027, 2, 1)))
+    out = text(view("GONE", replace(HELD, last_date=date(2027, 2, 1)), last=date(2027, 2, 1)))
     assert "Ended pairs, 20% stop (1)" in out
     assert "Ended without a full year of prices (counted at the last one): GONE" in out
+
+
+def test_a_pair_whose_final_days_had_no_close_is_named():
+    late = replace(HELD, last_date=date(2027, 7, 29))
+    assert "counted at the last one): GAP" in text(view("GAP", late))
 
 
 def test_a_pair_without_prices_is_named_and_not_averaged():

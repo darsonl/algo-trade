@@ -124,15 +124,15 @@ def bought(day, with_, without, sold=None, later=False):
 def test_the_report_by_hand():
     out = summarise([
         bought(JAN, -20.0, 10.0, sold=date(2007, 3, 1), later=True),
-        bought(JAN, -20.0, -50.0, sold=date(2007, 3, 9)),
+        bought(JAN, -20.0, -40.0, sold=date(2007, 3, 9)),
         bought(date(2008, 2, 1), 9.0, 9.0),
         Purchase("BBB", date(2009, 3, 2), False, None)], ["ZZZ"], CONFIG)
     text = "\n".join(out)
     assert "3 finished, 1 unfinished" in text and "No readable prices for 1: ZZZ" in text
     row = {line.split()[0]: line.split()[1:] for line in out if line[:4] in ("2007", "2008", "all ")}
-    assert row["2007"] == ["2", "-20.0", "-20.0", "+0.0", "+0.0", "10.0", "30.0", "100%", "50%"]
+    assert row["2007"] == ["2", "-20.0", "-15.0", "-5.0", "-5.0", "10.0", "30.0", "100%", "50%"]
     assert row["2008"] == ["1", "+9.0", "+9.0", "+0.0", "+0.0", "10.0", "30.0", "0%", "-"]
-    assert row["all"][:3] == ["3", "-10.3", "-10.3"]
+    assert row["all"][:5] == ["3", "-10.3", "-7.0", "-3.3", "+0.0"]
     assert "sold in 1 different months. The busiest: 2007-03 (2)" in text
     assert "  2007     2    0" in text
 
@@ -151,16 +151,21 @@ def batch(**frames):
 def test_a_later_listing_in_a_batch_loses_its_blank_rows():
     both = batch(OLD=prices(), NEW=prices(first=FEB))
     assert both["NEW"].isna().any().any()
-    new = script.readable(both, "NEW")
+    new = script.readable(both, "NEW", SESSIONS[-1])
     assert new.index[0] == FEB and not new.isna().any().any()
-    assert script.readable(both, "OLD").index[0] == SESSIONS[0]
+    assert script.readable(both, "OLD", SESSIONS[-1]).index[0] == SESSIONS[0]
 
 
 def test_a_stock_without_prices_is_unreadable():
     empty = prices()
     empty[:] = float("nan")
-    assert script.readable(batch(BAD=empty, OLD=prices()), "BAD") is None
-    assert script.readable(batch(OLD=prices()), "GONE") is None
+    assert script.readable(batch(BAD=empty, OLD=prices()), "BAD", SESSIONS[-1]) is None
+    assert script.readable(batch(OLD=prices()), "GONE", SESSIONS[-1]) is None
+
+
+def test_prices_that_stop_early_are_unreadable():
+    part = batch(CUT=prices(last=date(2008, 5, 1)), OLD=prices())
+    assert script.readable(part, "CUT", SESSIONS[-1]) is None
 
 
 @pytest.fixture
@@ -194,6 +199,21 @@ def test_a_second_run_downloads_only_what_could_not_be_read(market):
     assert len(market.asked) == 3
 
 
+def test_a_poor_refresh_keeps_the_saved_file(market, capsys):
+    market.ok.add("BAD-B")
+    script.load_prices(market.path, False)
+    before = market.path.read_bytes()
+    market.ok.remove("BAD-B")
+    assert script.main(["--refresh"]) == 1
+    assert "only 1 of 2" in capsys.readouterr().out and market.path.read_bytes() == before
+
+
+def test_a_stop_the_bot_would_refuse_is_refused(market, monkeypatch):
+    monkeypatch.setenv("TRAILING_STOP_PCT", "0")
+    with pytest.raises(ValueError, match="TRAILING_STOP_PCT"):
+        script.main([])
+
+
 def test_the_script_runs_end_to_end(market, capsys):
     assert script.main([]) == 0
     out = capsys.readouterr().out
@@ -205,7 +225,8 @@ def test_the_script_runs_end_to_end(market, capsys):
 def test_it_stops_without_a_stock_list(market, capsys, wiki):
     market.wiki.configure_mock(**wiki)
     assert script.main([]) == 1
-    assert "Stopped" in capsys.readouterr().out and not market.path.exists()
+    assert "could not get the stock list" in capsys.readouterr().out
+    assert market.asked == [] and not market.path.exists()
 
 
 def test_it_stops_when_nothing_could_be_downloaded(market, capsys):

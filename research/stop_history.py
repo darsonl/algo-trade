@@ -23,8 +23,8 @@ FIRST_PURCHASE = date(2007, 1, 1)
 FILTER_MONTHS = 3   # what the live filter downloads
 
 BIAS = (
-    "READ THIS FIRST: these are today's S&P 500 stocks. Companies that failed, were",
-    "acquired or left the index are missing, so the returns on both sides are probably",
+    "READ THIS FIRST: these are the S&P 500 stocks of one recent list. Companies that failed,",
+    "were acquired or left the index are missing, so the returns on both sides are probably",
     "too high. The effect on the difference between them is unknown. The stocks passed",
     "only the technical filter, so this is not a test of the bot's own posts.",
     "A spin-off or special dividend looks like a fall, and can cause a false sale.",
