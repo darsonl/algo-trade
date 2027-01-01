@@ -48,6 +48,12 @@ def test_a_stop_that_cost_money_says_cost():
     assert "the stop cost $100.00" in text(view(r=worse))
 
 
+def test_sales_are_listed_from_the_first_of_last_month():
+    # A sale on the day of the last summary was not yet known when it was sent.
+    assert "AAA: $80" in text(view(r=replace(SOLD, sold_on=date(2027, 8, 1))))
+    assert "AAA: $80" not in text(view(r=replace(SOLD, sold_on=date(2027, 7, 31))))
+
+
 def test_open_and_ended_pairs_and_different_percentages_are_never_averaged_together():
     s = summarise([view(), view(pct=15.0), view(ended=False), view("B")], [], TODAY)
     assert [(ended, pct, len(r)) for ended, pct, r in s.groups] == [

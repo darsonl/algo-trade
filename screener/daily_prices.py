@@ -45,7 +45,7 @@ def _usable(value) -> float | None:
 def _read_opens(hist, sessions) -> tuple[tuple[date, float | None], ...] | None:
     try:
         by_date = {ts.date(): _usable(v) for ts, v in hist["Open"].items()}
-    except (KeyError, TypeError, ValueError):
+    except Exception:  # Whatever is wrong here must not reach the real stop check.
         return None
     return tuple((day, by_date.get(day)) for day in sessions)
 
@@ -54,7 +54,7 @@ def _read_dividends(hist, sessions, closes) -> tuple[tuple[date, float], ...] | 
     """None if any is unusable. A blank row, with no close either, counts as 0."""
     try:
         by_date = {ts.date(): float(v) for ts, v in hist["Dividends"].items()}
-    except (KeyError, TypeError, ValueError):
+    except Exception:  # Whatever is wrong here must not reach the real stop check.
         return None
     out = []
     for day in sessions:

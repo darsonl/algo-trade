@@ -127,16 +127,22 @@ def prices(closes: dict, splits=(), opens=None, dividends=None, through=None):
         dividends=tuple((DAYS[i], dividends.get(i, 0.0)) for i in closes))
 
 
+def unsaved(problem, saved, download, today, price=None):
+    """`price` defaults to one the first close agrees with."""
+    price = price or (saved[0].close if saved else download.closes[0][1])
+    return unsaved_rows(price, BOUGHT, problem, saved, download, today)
+
+
 def test_the_first_download_saves_every_session():
-    got, problem = unsaved_rows(BOUGHT, None, [], prices({0: 10.0, 1: 11.0}), FAR)
+    got, problem = unsaved(None, [], prices({0: 10.0, 1: 11.0}), FAR)
     assert [(r.session, r.close) for r in got] == [(DAYS[0], 10.0), (DAYS[1], 11.0)]
     assert problem is None
 
 
 def test_prices_are_saved_on_the_basis_of_the_purchase_date():
     # 100 a share at purchase; 10-for-1 on day 2; Yahoo serves everything /10.
-    got, _ = unsaved_rows(
-        BOUGHT, None, rows(100.0, 110.0),
+    got, _ = unsaved(
+        None, rows(100.0, 110.0),
         prices({0: 10.0, 1: 11.0, 2: 12.0}, splits=[(DAYS[2], 10.0)],
                opens={2: 11.5}, dividends={2: 0.2}), FAR)
     assert [(r.session, r.open, r.close, r.dividend, r.split_multiplier) for r in got] == [
@@ -144,13 +150,13 @@ def test_prices_are_saved_on_the_basis_of_the_purchase_date():
 
 
 def test_a_split_on_or_before_the_purchase_date_is_not_applied():
-    got, _ = unsaved_rows(BOUGHT, None, [], prices({0: 10.0}, splits=[(BOUGHT, 2.0)]), FAR)
+    got, _ = unsaved(None, [], prices({0: 10.0}, splits=[(BOUGHT, 2.0)]), FAR)
     assert got[0].close == 10.0
 
 
 def test_nothing_is_saved_on_the_day_of_a_split():
-    got, problem = unsaved_rows(
-        BOUGHT, "earlier", rows(100.0),
+    got, problem = unsaved(
+        "earlier", rows(100.0),
         prices({0: 10.0, 1: 11.0}, splits=[(DAYS[2], 10.0)]), DAYS[2])
     assert (got, problem) == ([], "earlier")
 
@@ -158,36 +164,36 @@ def test_nothing_is_saved_on_the_day_of_a_split():
 def test_closes_restated_before_the_split_is_listed_are_held_back_then_saved():
     saved = rows(100.0, 110.0)
     early = prices({0: 10.0, 1: 11.0, 2: 12.0})
-    got, problem = unsaved_rows(BOUGHT, None, saved, early, FAR)
+    got, problem = unsaved(None, saved, early, FAR)
     assert got == [] and "split" in problem
     listed = prices({0: 10.0, 1: 11.0, 2: 12.0}, splits=[(DAYS[2], 10.0)])
-    got, problem = unsaved_rows(BOUGHT, problem, saved, listed, FAR)
+    got, problem = unsaved(problem, saved, listed, FAR)
     assert problem is None and got[0].close == pytest.approx(120.0)
 
 
 def test_a_split_listed_after_its_prices_were_saved_is_reported():
     saved = rows(100.0, 110.0, 12.0)   # day 2 was saved before the split was known
     listed = prices({0: 10.0, 1: 11.0, 2: 12.0, 3: 12.1}, splits=[(DAYS[2], 10.0)])
-    got, problem = unsaved_rows(BOUGHT, None, saved, listed, FAR)
+    got, problem = unsaved(None, saved, listed, FAR)
     assert got == [] and "split" in problem
 
 
 def test_only_the_latest_saved_close_can_clear_a_problem():
     saved = rows(100.0, 110.0, 12.0)
     gap = prices({0: 10.0, 1: 11.0, 2: None, 3: 12.1}, splits=[(DAYS[2], 10.0)])
-    assert unsaved_rows(BOUGHT, "earlier", saved, gap, FAR) == ([], "earlier")
+    assert unsaved("earlier", saved, gap, FAR) == ([], "earlier")
 
 
 def test_an_ordinary_revision_is_not_a_problem():
-    got, problem = unsaved_rows(BOUGHT, None, rows(100.0), prices({0: 104.0, 1: 90.0}), FAR)
+    got, problem = unsaved(None, rows(100.0), prices({0: 104.0, 1: 90.0}), FAR)
     assert problem is None and got[0].close == 90.0
 
 
 def test_saving_stops_at_a_missing_close_until_five_later_sessions_have_one():
     four = {0: 10.0, 1: None, **{i: 11.0 for i in range(2, 6)}}
-    got, _ = unsaved_rows(BOUGHT, None, [], prices(four), FAR)
+    got, _ = unsaved(None, [], prices(four), FAR)
     assert [r.session for r in got] == [DAYS[0]]
-    got, _ = unsaved_rows(BOUGHT, None, [], prices(
+    got, _ = unsaved(None, [], prices(
         {**four, 6: 11.0}, opens={1: 10.5}, dividends={1: 0.3}), FAR)
     assert len(got) == 7
     assert (got[1].close, got[1].open, got[1].dividend) == (None, 10.5, 0.3)
@@ -195,24 +201,44 @@ def test_saving_stops_at_a_missing_close_until_five_later_sessions_have_one():
 
 def test_several_missing_closes_in_a_row_need_the_same_five():
     closes = {0: 10.0, 1: None, 2: None, **{i: 11.0 for i in range(3, 8)}}
-    got, _ = unsaved_rows(BOUGHT, None, [], prices(closes), FAR)
+    got, _ = unsaved(None, [], prices(closes), FAR)
     assert [r.close for r in got] == [10.0, None, None] + [11.0] * 5
 
 
 def test_a_close_that_arrives_after_being_skipped_changes_nothing():
     saved = rows(10.0, None, *[11.0] * 5)
     late = prices({0: 10.0, 1: 3.0, **{i: 11.0 for i in range(2, 8)}})
-    got, _ = unsaved_rows(BOUGHT, None, saved, late, FAR)
+    got, _ = unsaved(None, saved, late, FAR)
     assert [r.session for r in got] == [DAYS[7]]
+
+
+@pytest.mark.parametrize("first, second", [(10.0, 11.0), (1000.0, 1100.0)])
+def test_a_first_download_on_the_wrong_basis_is_not_saved(first, second):
+    # Restated but not listed, and listed but not restated.
+    assert unsaved(None, [], prices({0: first, 1: second}), FAR, price=100.0) == ([], None)
+
+
+def test_a_possible_split_waits_until_it_is_listed():
+    got, _ = unsaved(None, rows(100.0), prices({0: 100.0, 1: 80.0}), FAR)
+    assert got == []                                   # a 5-for-4 split, unlisted
+    listed = prices({0: 80.0, 1: 80.0}, splits=[(DAYS[1], 1.25)])
+    got, _ = unsaved(None, rows(100.0), listed, FAR)
+    assert [r.close for r in got] == [100.0]
+
+
+def test_a_real_crash_is_saved_after_five_later_sessions():
+    closes = {0: 100.0, **{i: 50.0 for i in range(1, 6)}}
+    assert len(unsaved(None, [], prices(closes), FAR)[0]) == 1
+    assert len(unsaved(None, [], prices({**closes, 6: 50.0}), FAR)[0]) == 7
 
 
 def test_nothing_after_the_end_date_is_saved():
     with patch.object(paper_pairs, "PAIR_DAYS", 2):   # ends on DAYS[2]
-        got, _ = unsaved_rows(BOUGHT, None, [], prices({i: 10.0 for i in range(6)}), FAR)
+        got, _ = unsaved(None, [], prices({i: 10.0 for i in range(6)}), FAR)
         assert [r.session for r in got] == DAYS[:3]
         # Later closes still count towards settling a missing one.
         closes = {0: 10.0, 1: 10.0, 2: None, **{i: 10.0 for i in range(3, 8)}}
-        got, _ = unsaved_rows(BOUGHT, None, [], prices(closes), FAR)
+        got, _ = unsaved(None, [], prices(closes), FAR)
         assert [r.session for r in got] == DAYS[:3] and got[2].close is None
 
 
@@ -327,9 +353,49 @@ def test_skipped_posts_do_not_start_backdated_pairs(config, market):
         assert [p["status"] for p in pairs(config)] == ["ended"]
         step(config, DAYS[8])
         assert len(pairs(config)) == 1
-        post(config, day=DAYS[8])
-        step(config, DAYS[8])
-        assert [p["purchase_date"] for p in pairs(config)] == ["2026-08-03", DAYS[8].isoformat()]
+        post(config, day=DAYS[9])
+        step(config, DAYS[9])
+        assert [p["purchase_date"] for p in pairs(config)] == ["2026-08-03", DAYS[9].isoformat()]
+
+
+def test_a_post_on_the_scan_that_ends_the_last_pair_starts_the_next(config, market):
+    with patch.object(paper_pairs, "PAIR_DAYS", 4):   # ends Friday
+        post(config)
+        post(config, day=DAYS[5])
+        step(config, DAYS[5])
+    assert [(p["purchase_date"], p["status"]) for p in pairs(config)] == [
+        ("2026-08-03", "ended"), (DAYS[5].isoformat(), "open")]
+
+
+def test_a_pair_lasts_365_days():
+    bought, last = date(2025, 8, 4), date(2026, 8, 4)
+    assert paper_pairs.end_date(bought) == last
+    assert paper_pairs._has_full_year(bought, last)
+    assert not paper_pairs._has_full_year(bought, last - timedelta(days=1))
+
+
+def test_a_stock_with_no_price_at_all_still_ends(config, market):
+    post(config)
+    market.broken.add("AAPL")
+    with patch.object(paper_pairs, "PAIR_DAYS", 10), patch.object(paper_pairs, "END_WAIT_DAYS", 5):
+        step(config, date(2026, 8, 17))
+        step(config, date(2026, 8, 19))
+    assert pairs(config)[0]["status"] == "ended" and saved(config, 1) == []
+
+
+def test_an_update_is_dropped_if_another_process_saved_meanwhile(config, market):
+    post(config)
+    step(config, BOUGHT)
+    real = paper_pairs.unsaved_rows
+
+    def slow(*args):
+        with immediate_transaction(config.db_path) as conn:
+            queries.save_paper_update(conn, 1, rows(99.0), "split?", ended=False)
+        return real(*args)
+    with patch.object(paper_pairs, "unsaved_rows", slow):
+        step(config, DAYS[4])
+    assert [r[2] for r in saved(config, 1)] == [99.0]
+    assert pairs(config)[0]["price_problem"] == "split?"
 
 
 def test_a_pair_ends_once_its_last_session_is_saved(config, market):
@@ -390,7 +456,7 @@ def test_failing_stocks_do_not_hold_up_a_healthy_one(config, market):
 def test_one_pairs_error_does_not_stop_the_next(config, market):
     post(config, "AAA"); post(config, "BBB")
     real = paper_pairs.unsaved_rows
-    good = real(BOUGHT, None, [], market("BBB", BOUGHT, morning(DAYS[3])), DAYS[3])
+    good = real(100.0, BOUGHT, None, [], market("BBB", BOUGHT, morning(DAYS[3])), DAYS[3])
     with patch.object(paper_pairs, "unsaved_rows", side_effect=[RuntimeError("bug"), good]):
         step(config, DAYS[3])
     assert saved(config, 1) == [] and len(saved(config, 2)) == 3
@@ -399,7 +465,7 @@ def test_one_pairs_error_does_not_stop_the_next(config, market):
 def test_a_failed_save_leaves_neither_prices_nor_an_end(config, market):
     post(config)
     step(config, BOUGHT)
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="stop"):
         with immediate_transaction(config.db_path) as conn:
             queries.save_paper_update(conn, 1, rows(100.0), None, ended=True)
             raise RuntimeError("stop")

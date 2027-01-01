@@ -26,12 +26,18 @@ def test_the_step_changes_only_its_own_tables(tmp_path):
     with get_cursor(db) as conn:
         conn.execute("INSERT INTO positions (ticker, shares, avg_cost_usd, entry_date, status)"
                      " VALUES ('AAPL', 2, 100.0, '2026-08-03', 'open')")
+        rec = conn.execute(
+            "INSERT INTO recommendations (ticker, signal, reasoning, price, status, expires_at)"
+            " VALUES ('AAPL', 'BUY', 'r', 100.0, 'pending', '2026-08-04 14:00:00')").lastrowid
+        conn.execute("INSERT INTO trades (recommendation_id, ticker, shares, price)"
+                     " VALUES (?, 'AAPL', 2, 100.0)", (rec,))
     before = _tables(db)
     market = Market()
     market.closes = {("AAPL", d): 50.0 for d in DAYS[1:]}   # the stop is due
     with patch.object(paper_pairs, "fetch_daily_prices", market):
-        asyncio.run(paper_pairs.run_paper_step(config, morning(DAYS[4])))
+        asyncio.run(paper_pairs.run_paper_step(config, morning(DAYS[9])))
     after = _tables(db)
+    assert paper_pairs.load(db, "2026-08-01")[0][0].replay.sold_on == DAYS[2]
     assert {n for n in after if after[n] != before[n]} == {"paper_pairs", "paper_prices"}
 
 

@@ -38,6 +38,9 @@ LATER_CLOSES_NEEDED = 5
 # A saved close and the same one downloaded again differ by more than this only
 # if a split is missing from one of them. A judgment, not a measurement.
 MAX_CLOSE_CHANGE = 0.05
+# A close this far from the one before waits for the same later closes, because it
+# may be a split Yahoo has not listed yet. A real move is only saved later.
+MAX_DAILY_MOVE = 0.15
 TIME_BUDGET_S = 120.0
 ALERT_PREFIX = "Paper comparison, "
 
@@ -161,8 +164,8 @@ def _compare(saved, closes: dict, problem: str | None) -> str | None:
     return problem
 
 
-def unsaved_rows(purchase_date: date, problem: str | None, saved, prices: DailyPrices,
-                 today: date) -> tuple[list[PaperPrice], str | None]:
+def unsaved_rows(purchase_price: float, purchase_date: date, problem: str | None,
+                 saved, prices: DailyPrices, today: date) -> tuple[list[PaperPrice], str | None]:
     """The rows to save and the pair's price problem. Pure.
 
     `prices` must have its opens and dividends.
@@ -181,6 +184,7 @@ def unsaved_rows(purchase_date: date, problem: str | None, saved, prices: DailyP
 
     opens, dividends = dict(prices.opens), dict(prices.dividends)
     last_saved = saved[-1].session if saved else None
+    before = next((r.close for r in reversed(saved) if r.close is not None), purchase_price)
     days = [day for day, _ in prices.closes]
     rows = []
     for i, day in enumerate(days):
@@ -188,11 +192,14 @@ def unsaved_rows(purchase_date: date, problem: str | None, saved, prices: DailyP
             continue
         if day > end_date(purchase_date):
             break
-        if closes[day] is None and sum(
+        close = closes[day]
+        doubtful = close is None or abs(close / before - 1) > MAX_DAILY_MOVE
+        if doubtful and sum(
                 closes[d] is not None for d in days[i + 1:]) < LATER_CLOSES_NEEDED:
             break
+        before = before if close is None else close
         rows.append(PaperPrice(
-            session=day, close=closes[day], dividend=dividends[day] * multiplier,
+            session=day, close=close, dividend=dividends[day] * multiplier,
             open=None if opens[day] is None else opens[day] * multiplier,
             split_multiplier=float(multiplier)))
     return rows, None
@@ -281,7 +288,8 @@ def _update_pair(config, pair, instant) -> None:
         prices = fetch_daily_prices(pair["ticker"], purchase_date, instant)
         if prices.opens is None or prices.dividends is None:
             raise PricesUnavailable("the opening prices or dividends were unusable")
-        rows, problem = unsaved_rows(purchase_date, problem, saved, prices, today)
+        rows, problem = unsaved_rows(
+            pair["purchase_price"], purchase_date, problem, saved, prices, today)
     except PricesUnavailable as exc:
         logger.warning("No paper prices for %s: %s", pair["ticker"], exc)
 
@@ -295,6 +303,11 @@ def _update_pair(config, pair, instant) -> None:
     overdue = (today > end_date(purchase_date) + timedelta(days=END_WAIT_DAYS)
                and tried_since_end)
     with immediate_transaction(config.db_path) as conn:
+        now = next((p for p in queries.get_paper_pairs(conn, "open")
+                    if p["id"] == pair["id"]), None)
+        if now is None or any(now[k] != pair[k] for k in ("last_session", "price_problem")):
+            logger.info("Another process updated %s meanwhile; nothing saved", pair["ticker"])
+            return
         queries.save_paper_update(
             conn, pair["id"], rows, problem,
             ended=_has_full_year(purchase_date, last_session) or overdue, instant=instant)
@@ -321,6 +334,8 @@ async def run_paper_step(config, instant: datetime | None = None) -> str | None:
                 await asyncio.to_thread(_update_pair, config, pair, instant)
             except Exception:
                 logger.exception("Paper update failed for %s", pair["ticker"])
+        # Again, for a post whose stock had a pair that has just ended.
+        await asyncio.to_thread(_start_pairs, config)
         return await asyncio.to_thread(monthly_summary, config, instant)
 
 
@@ -364,6 +379,7 @@ class Summary:
 def load(db_path: str, since: str) -> tuple[list[PairView], list]:
     """Every pair, and each post since `since` with why it was not followed."""
     with get_cursor(db_path) as conn:
+        conn.execute("BEGIN")   # One snapshot, or a scan could change it between reads.
         pairs = sorted(queries.get_paper_pairs(conn),
                        key=lambda p: (p["purchase_date"], p["id"]))
         rows = {p["id"]: _read_rows(conn, p["id"]) for p in pairs}
@@ -387,6 +403,8 @@ def summarise(pairs: list[PairView], skipped: list, today: date) -> Summary:
         if p.counted:
             groups.setdefault((not p.ended, p.stop_pct), []).append(p.replay)
     counted = [p for p in pairs if p.counted]
+    # From the 1st: a sale on the day of the last summary was not known to it.
+    last_month = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
     return Summary(
         open=sum(not p.ended for p in pairs), ended=sum(p.ended for p in pairs),
         stopped=sum(p.replay.sold_on is not None for p in counted),
@@ -394,7 +412,7 @@ def summarise(pairs: list[PairView], skipped: list, today: date) -> Summary:
         groups=[(not unfinished, pct, replays)
                 for (unfinished, pct), replays in sorted(groups.items())],
         recent_sales=[p for p in counted if p.replay.sold_on
-                      and p.replay.sold_on > today - timedelta(days=31)],
+                      and p.replay.sold_on >= last_month],
         short=[p for p in pairs if p.ended
                and not _has_full_year(p.purchase_date, p.last_session)],
         no_recent=[p for p in pairs if not p.ended
@@ -432,7 +450,7 @@ def summary_lines(s: Summary) -> list[str]:
     for group in s.groups:
         out += _group_lines(*group)
     if s.recent_sales:
-        out.append("Sold by the stop in the past month:")
+        out.append("Sold by the stop since the start of last month:")
         for p in s.recent_sales:
             r = p.replay
             out.append(f"  {p.ticker}: ${r.sale_price:.2f} on {r.sold_on}, "

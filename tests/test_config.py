@@ -218,4 +218,4 @@ def test_the_paper_start_date_must_be_empty_or_an_exact_date(monkeypatch, value,
         config._validate_paper_start_date()
     else:
         with pytest.raises(ValueError, match="PAPER_START_DATE"):
-            config._validate_paper_start_date()
+            config.validate()

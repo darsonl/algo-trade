@@ -418,5 +418,10 @@ def test_a_database_without_paper_tables_gains_them(tmp_path):
     initialize_db(db)
     initialize_db(db)
     with sqlite3.connect(db) as conn:
-        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
-    assert {"paper_pairs", "paper_prices", "idx_open_paper_pair_per_ticker"} <= names
+        add = ("INSERT INTO paper_pairs (observation_id, ticker, purchase_date,"
+               " purchase_price, stop_pct, status) VALUES (?, 'AAPL', '2026-08-03', 1, 20, ?)")
+        conn.execute(add, (1, "ended"))
+        conn.execute(add, (2, "open"))
+        conn.execute("SELECT * FROM paper_prices")
+        with pytest.raises(sqlite3.IntegrityError):   # one OPEN pair per stock
+            conn.execute(add, (3, "open"))

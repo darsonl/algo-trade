@@ -115,6 +115,14 @@ def test_a_fault_in_either_leaves_the_closes_usable(opens, dividends):
     assert prices.dividends is None
 
 
+def test_a_duplicated_column_leaves_the_closes_usable():
+    hist = _hist({WED: 10.0, THU: 11.0, FRI: 12.0})
+    hist["Dividends"] = 0.0
+    extra = pd.DataFrame({"Open": [1.0, 1.0, 1.0]}, index=hist.index)
+    prices, _ = _load(pd.concat([hist, extra, extra], axis=1))
+    assert prices.opens is None and prices.closes[-1] == (FRI, 12.0)
+
+
 def test_a_blank_row_has_no_dividend_rather_than_an_unreadable_one():
     nan = float("nan")
     prices = _full([9.5, nan, 11.5], [0.0, nan, 0.0], closes=(10.0, nan, 12.0))

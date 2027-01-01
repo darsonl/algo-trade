@@ -57,7 +57,7 @@ None.
 
 *   **Given**: an open pair, and more posts for the same stock.
 *   **When**: the pair ends.
-*   **Then**: none of those posts opens a pair. The next post dated after the pair's end date does. The report counts the posts that were not followed.
+*   **Then**: none of those posts opens a pair. The next post dated after the pair's end date does, in the same step if the pair ends then. The report counts the posts that were not followed.
 
 ### CUJ 3: The bot misses several sessions
 
@@ -118,6 +118,8 @@ Prices come from `fetch_daily_prices`, which downloads from the purchase date ea
 
 **Sessions are saved in date order, without gaps.** At a session with no close, saving stops and later scans try again. Once five later sessions have closes, the missing one is saved with an empty close, keeping any opening price and dividend. Its row then exists, so a later download cannot fill it in and change the past.
 
+**A close more than 15% from the one before waits in the same way.** *Added 2027-01-01 after the code review.* It may be a split that Yahoo has not listed, and a wrong price could never be corrected. The first close is compared with the purchase price. A real fall gives the same result, about a week later. The 15% is a judgment: below the 20% drop of a 5-for-4 split, and rarely reached by an ordinary day.
+
 **Nothing is saved for a pair on the day of a split.** Whether Yahoo has already restated its prices that morning is not certain.
 
 **A split that Yahoo lists late is caught by comparison.** Before saving, the latest saved close is compared with the same session in the new download. If they differ by more than 5%, nothing is saved and the pair is marked with a price problem. It stays out of the averages and is named in the report. Each scan checks again, and the mark is removed when the two agree. The 5% is a judgment, not a measurement.
@@ -161,7 +163,7 @@ Returns use `dividend_factor`, `adjusted_entry` and `compute_return` from `resea
 *   for ended pairs: the average return with and without the stop, and what the stop saved or cost;
 *   the same for open pairs, labelled as unfinished;
 *   the average and the worst of the largest falls on each side, over the same pairs;
-*   each stock the stop sold in the past month: its sale price and the change since;
+*   each stock the stop sold since the start of last month: its sale price and the change since;
 *   pairs that ended without a full year of prices, pairs with no recent prices, and pairs with a price problem, by name.
 
 Until a pair has ended, it says so instead of printing an average.
@@ -189,7 +191,7 @@ The script tests only the configured percentage. Comparing several levels would 
 | Risk or limit | Effect | Handling |
 |---|---|---|
 | Real sales are not automatic | A real sale needs approval after the 09:35 scan. It can be later than the opening price, rejected or unfilled | Stated in the report. Paper measures an ideal stop, not the alert process |
-| A split listed late | Looks like a large fall | The 5% comparison keeps the pair out of the averages |
+| A split listed late | Looks like a large fall | A move over 15% waits for five later sessions. If the split is listed later still, the 5% comparison keeps the pair out of the averages |
 | A spin-off or special dividend | Looks like a fall, and can cause a paper sale | Not detected. Every stop sale is listed by name |
 | A stock stops trading | Its later value is unknown. One that became worthless is valued too high, which understates what the stop saved | Ends at its last saved close, and is named beside the averages |
 | Yahoo is down | No new prices | Later scans catch up |
@@ -313,7 +315,7 @@ Build in this order, with the tests passing after each step: tables and queries,
 
 **`research/paper_pairs.py`**
 
-*   `unsaved_rows(pair, saved, prices, today)`: pure. Returns the rows to save, or the price problem. Applies the conversion, the split-day rule, the comparison and the five-session rule.
+*   `unsaved_rows(purchase_price, purchase_date, problem, saved, prices, today)`: pure. Returns the rows to save, or the price problem. Applies the conversion, the split-day rule, the comparison and the five-session rule.
 *   `replay_pair(purchase_price, purchase_date, stop_pct, rows)`: pure. Returns a `Replay` with the sale, both returns and largest falls, and the last close used. For an open pair these are the figures so far. Also used by Part 2.
 *   `run_paper_step(config, instant=None)`: async, with downloads and database work in `asyncio.to_thread`. Returns the monthly summary when one is due.
 *   `summarise(pairs, posts, today)` and `summary_lines(...)`: one calculation for the script and the alert.
