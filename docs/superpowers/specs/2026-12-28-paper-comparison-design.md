@@ -1,9 +1,9 @@
 # Paper Comparison and History Test for the Trailing Stop
 
 *   **Author:** Trading Bot Dev
-*   **Status:** Draft. Split from the trailing stop design on 2026-12-28. One open question. Not yet reviewed in this form.
+*   **Status:** Draft. Split from the trailing stop design on 2026-12-28. The author confirmed the remaining definitions on 2027-01-01. No open questions. Not yet reviewed in this form.
 *   **Date:** 2026-12-28
-*   **Depends on:** [20% Trailing Stop](2026-12-28-trailing-stop-design.md), Part 2, for the price loader and stop rule. Its Terms section applies here.
+*   **Depends on:** [20% Trailing Stop](2026-12-28-trailing-stop-design.md), Part 2 (merged in #75), for the price loader and stop rule. Its Terms section applies here.
 
 --------------------------------------------------------------------------------
 
@@ -39,7 +39,7 @@ Paper alone answers slowly. It starts with the next posts, and stop sales tend t
 
 ## Open Questions
 
-1.  **Which definitions and history-test choices should be used?** The review found several left open. This draft proposes an answer for each, marked *Proposed*.
+None. The definitions and history-test choices that an earlier review found open were confirmed by the author on 2027-01-01.
 
 ## Critical User Journeys (CUJs)
 
@@ -99,7 +99,7 @@ Posts are considered in date order. The purchase price is the post's `reference_
 The step replays completed sessions since purchase through the rule in `risk/trailing_stop.py`, so paper and real alerts use one calculation of the highest close. Their prices can still differ slightly, because paper reads saved prices and the real check downloads fresh ones.
 
 *   **The stop is hit**: the stop side sells at the next session's opening price and then holds cash, which earns nothing. The sale is saved once. A sale counts only if its session is on or before the pair's end date, 365 days after purchase.
-*   **The next opening price is missing**: use the first later session with an opening price. *Proposed.*
+*   **The next opening price is missing**: use the first later session with an opening price.
 *   **12 months pass**: any side still held is valued at the last close on or before the end date. The pair ends and its results are saved. If the stop never fired, both sides have the same return.
 *   **A close is missing**: the pair waits at that session, and later scans try again. Once five later sessions have prices, the missing one is skipped, including when several in a row are missing.
 *   **30 days without progress**: the pair is listed as unreadable for a manual check. It is never valued at zero and never dropped from the counts.
@@ -118,8 +118,6 @@ A saved price or result is never changed. Past results therefore stay the same i
 
 ### Measures
 
-*Proposed*, to be confirmed before building:
-
 | Measure | Definition |
 |---|---|
 | Return | Total return from the purchase price to the sale or end price, including dividends |
@@ -137,7 +135,7 @@ A script prints the full report at any time. The first stock scan of each month 
 *   average and worst largest fall on each side;
 *   for each stock the stop sold: the sale price and what the stock has done since.
 
-The short version is cut to 1,900 characters and points to the script for the rest. Discord refuses messages over 2,000, and one refused message would hold up later ops alerts.
+The short version points to the script for the rest. It needs no length limit of its own: since #76 the bot splits long ops alerts when it sends them.
 
 ### Test on past prices
 
@@ -145,9 +143,9 @@ A script, run by hand, applies the same stop to many more purchases than paper c
 
 *   **Stocks**: today's S&P 500 list.
 *   **Purchases**: on the first session of each month since 2007, buy each stock that passes the bot's technical filter (RSI and 50-day average) on the previous close and has no open pair. The purchase price is that day's opening price.
-*   **Filter prices**: three calendar months of dividend-adjusted closes, as the live filter uses. Returns use the same price basis as paper. *Proposed.*
-*   **Pairs**: the same calculation as paper, for up to 12 months. Pairs that have not finished are counted but left out of the averages. *Proposed.*
-*   **Results**: the average and median difference in return, the largest fall on each side, the share of stopped stocks that later traded above their sale price, and each year of purchase separately (*Proposed*). The report also counts the different months in which stops happened.
+*   **Filter prices**: three calendar months of dividend-adjusted closes, as the live filter uses. Returns use the same price basis as paper.
+*   **Pairs**: the same calculation as paper, for up to 12 months. Pairs that have not finished are counted but left out of the averages.
+*   **Results**: the average and median difference in return, the largest fall on each side, the share of stopped stocks that later traded above their sale price, and each year of purchase separately. The report also counts the different months in which stops happened.
 
 It cannot copy the bot's real choices. Past forward P/E figures and past analyst verdicts are not available, so it tests the stop on stocks passing the technical filter, not on the bot's posts.
 
@@ -218,7 +216,7 @@ Paper reads `shadow_observations` and writes only to `paper_pairs` and `paper_pr
 
 ## Detailed Implementation Plan
 
-Each part is one pull request. The proposed definitions must be confirmed before it is built.
+Each part is one pull request.
 
 ### Database changes
 
@@ -262,7 +260,7 @@ A row is saved only when its close is usable, so a missing close can be filled b
 | `main.py` (Modify) | `run_scan` calls the paper step after the scan lock is released, then sends the monthly summary as an ops alert. |
 | `config.py`, `.env.example` (Modify) | `PAPER_START_DATE`, default empty. Startup refuses a value that is not a date. |
 | `scripts/paper_report.py` (Create) | The full report. Reads the database only. |
-| `tests/test_paper_pairs.py` (Create) | Next-open sale; a gap below the stop; a pair never stopped; the 12-month end; a trigger on the final day; missed sessions giving the same result; saved results unchanged after Yahoo revises its history; a split before and after saving, and one dated today; a split and a dividend together, checked against a hand calculation; missing prices; an unreadable stock; **several skipped posts followed by an ended pair**; the least recent pairs first; the summary cut to length. |
+| `tests/test_paper_pairs.py` (Create) | Next-open sale; a gap below the stop; a pair never stopped; the 12-month end; a trigger on the final day; missed sessions giving the same result; saved results unchanged after Yahoo revises its history; a split before and after saving, and one dated today; a split and a dividend together, checked against a hand calculation; missing prices; an unreadable stock; **several skipped posts followed by an ended pair**; the least recent pairs first. |
 | `tests/test_paper_isolation.py` (Create) | The paper step changes no row outside its own tables, holds no scan lock, and an error in it does not stop the scan. |
 | `tests/test_daily_prices.py`, `tests/test_db_migrations.py`, `tests/test_config.py` (Modify) | The new price fields, tables and setting. |
 
@@ -271,7 +269,7 @@ A row is saved only when its close is usable, so a missing close can be filled b
 | File | Change |
 |---|---|
 | `research/stop_history.py` (Create) | Choose purchases with `compute_rsi` and `evaluate_technicals`, replay them with `replay_pair` and summarise. No network or database access. |
-| `scripts/stop_history_test.py` (Create) | Take the list from `get_sp500_tickers`, download prices from late 2006 in batches of 50 (*Proposed*), print the bias statement and then the results, and list stocks whose prices could not be read. `--refresh` downloads again. |
+| `scripts/stop_history_test.py` (Create) | Take the list from `get_sp500_tickers`, download prices from late 2006 in batches of 50, print the bias statement and then the results, and list stocks whose prices could not be read. `--refresh` downloads again. |
 | `.gitignore` (Modify) | Ignore the saved price file, `stop_history_prices.pkl`, in the project root. |
 | `tests/test_stop_history.py` (Create) | Purchases use only earlier prices; one open pair per stock; a stock not yet trading is skipped; the bias statement always appears; results match a small example worked out by hand. |
 
@@ -283,7 +281,7 @@ A row is saved only when its close is usable, so a missing close can be filled b
 
 *   **Unit tests** pass locally and in CI, and deliberate breaks in the replay make a test fail.
 *   **Database copy**: run the migration and one paper step on a copy made with `scripts/backup_db.py`.
-*   **Review**: run the EGM review on this document once the proposed definitions are confirmed. Codex reviews each part before merge.
+*   **Review**: run the EGM review on this document before building. Codex reviews each part before merge.
 *   **First session**: confirm that every stock post that day either opened a pair or is counted as not followed.
 
 --------------------------------------------------------------------------------
