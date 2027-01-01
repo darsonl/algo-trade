@@ -86,3 +86,44 @@ def test_a_download_without_a_split_column_raises():
 def test_an_unusable_split_ratio_raises(bad):
     with pytest.raises(PricesUnavailable, match="split ratio"):
         _load(_hist({WED: 10.0, THU: 11.0, FRI: 12.0}, {THU: bad}))
+
+
+# ── Opening prices and dividends, which only paper uses ──────────────────────
+
+def _full(opens=None, dividends=None, closes=(10.0, 11.0, 12.0)):
+    hist = _hist(dict(zip((WED, THU, FRI), closes)))
+    if opens is not None:
+        hist["Open"] = opens
+    if dividends is not None:
+        hist["Dividends"] = dividends
+    return _load(hist)[0]
+
+
+def test_opens_and_dividends_have_one_entry_per_session():
+    prices = _full([9.5, float("nan"), 11.5], [0.0, 0.25, 0.0])
+    assert prices.opens == ((WED, 9.5), (THU, None), (FRI, 11.5))
+    assert prices.dividends == ((WED, 0.0), (THU, 0.25), (FRI, 0.0))
+
+
+@pytest.mark.parametrize("opens, dividends", [
+    (None, None), (["x", 1.0, 1.0], [None, 0.0, 0.0]),
+    ([1.0, 1.0, 1.0], [float("nan"), 0.0, 0.0]), ([1.0, 1.0, 1.0], [-1.0, 0.0, 0.0]),
+    ([1.0, 1.0, 1.0], [float("inf"), 0.0, 0.0])])
+def test_a_fault_in_either_leaves_the_closes_usable(opens, dividends):
+    prices = _full(opens, dividends)
+    assert prices.closes == ((WED, 10.0), (THU, 11.0), (FRI, 12.0))
+    assert prices.dividends is None
+
+
+def test_a_duplicated_column_leaves_the_closes_usable():
+    hist = _hist({WED: 10.0, THU: 11.0, FRI: 12.0})
+    hist["Dividends"] = 0.0
+    extra = pd.DataFrame({"Open": [1.0, 1.0, 1.0]}, index=hist.index)
+    prices, _ = _load(pd.concat([hist, extra, extra], axis=1))
+    assert prices.opens is None and prices.closes[-1] == (FRI, 12.0)
+
+
+def test_a_blank_row_has_no_dividend_rather_than_an_unreadable_one():
+    nan = float("nan")
+    prices = _full([9.5, nan, 11.5], [0.0, nan, 0.0], closes=(10.0, nan, 12.0))
+    assert prices.dividends == ((WED, 0.0), (THU, 0.0), (FRI, 0.0))

@@ -1,4 +1,4 @@
-"""Daily closes and splits for one stock, on the market's calendar.
+"""Daily closes, splits, opening prices and dividends for one stock, on the market's calendar.
 
 A failed or empty download raises. There is no empty result, because a caller
 could mistake one for "the price did not fall".
@@ -24,16 +24,47 @@ class DailyPrices:
     The sessions come from the calendar, not the download, so one that Yahoo
     left out is there with a None close. `splits` includes one dated today:
     Yahoo may already have restated earlier closes for it.
+
+    `opens` and `dividends` have the same sessions as `closes`. None means they
+    could not be read. Only the paper comparison uses them, so a fault in either
+    must not stop the real stop check from judging the closes.
     """
 
     closes: tuple[tuple[date, float | None], ...]
     splits: tuple[tuple[date, float], ...]
     through: date
+    opens: tuple[tuple[date, float | None], ...] | None = None
+    dividends: tuple[tuple[date, float], ...] | None = None
 
 
 def _usable(value) -> float | None:
     price = float(value)
     return price if math.isfinite(price) and price > 0 else None
+
+
+def _read_opens(hist, sessions) -> tuple[tuple[date, float | None], ...] | None:
+    try:
+        by_date = {ts.date(): _usable(v) for ts, v in hist["Open"].items()}
+    except Exception:  # Whatever is wrong here must not reach the real stop check.
+        return None
+    return tuple((day, by_date.get(day)) for day in sessions)
+
+
+def _read_dividends(hist, sessions, closes) -> tuple[tuple[date, float], ...] | None:
+    """None if any is unusable. A blank row, with no close either, counts as 0."""
+    try:
+        by_date = {ts.date(): float(v) for ts, v in hist["Dividends"].items()}
+    except Exception:  # Whatever is wrong here must not reach the real stop check.
+        return None
+    out = []
+    for day in sessions:
+        amount = by_date.get(day, 0.0)
+        if math.isnan(amount) and closes.get(day) is None:
+            amount = 0.0
+        if not math.isfinite(amount) or amount < 0:
+            return None
+        out.append((day, amount))
+    return tuple(out)
 
 
 def fetch_daily_prices(
@@ -66,9 +97,11 @@ def fetch_daily_prices(
             raise PricesUnavailable(f"the split ratio on {day} is unusable")
         splits.append((day, ratio))
 
+    sessions = sessions_between(purchase_date, through)
     return DailyPrices(
-        closes=tuple((day, by_date.get(day))
-                     for day in sessions_between(purchase_date, through)),
+        closes=tuple((day, by_date.get(day)) for day in sessions),
         splits=tuple(sorted(splits)),
         through=through,
+        opens=_read_opens(hist, sessions),
+        dividends=_read_dividends(hist, sessions, by_date),
     )

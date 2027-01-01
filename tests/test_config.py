@@ -205,3 +205,17 @@ def test_an_impossible_stop_percentage_fails_startup(monkeypatch, bad):
     monkeypatch.delenv("PAPER_TRADING", raising=False)
     with pytest.raises(ValueError, match="TRAILING_STOP_PCT"):
         Config().validate()
+
+
+@pytest.mark.parametrize("value, ok", [
+    ("", True), ("2027-01-04", True), ("20270104", False), ("2027-1-4", False),
+    ("2027-W01-1", False), ("2027-02-30", False), ("tomorrow", False)])
+def test_the_paper_start_date_must_be_empty_or_an_exact_date(monkeypatch, value, ok):
+    monkeypatch.setenv("PAPER_START_DATE", value)
+    config = Config()
+    assert config.paper_start_date == value
+    if ok:
+        config._validate_paper_start_date()
+    else:
+        with pytest.raises(ValueError, match="PAPER_START_DATE"):
+            config.validate()

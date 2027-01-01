@@ -265,6 +265,45 @@ def _create_shadow_tables(conn) -> None:
     conn.commit()
 
 
+def _create_paper_tables(conn: sqlite3.Connection) -> None:
+    """The paper comparison: see specs/2026-12-28-paper-comparison-design.md.
+
+    Results are not stored. They are replayed from `paper_prices`, whose rows are
+    never changed. Prices are on the share basis of the purchase date.
+    """
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS paper_pairs (
+               id                INTEGER PRIMARY KEY AUTOINCREMENT,
+               observation_id    INTEGER NOT NULL UNIQUE REFERENCES shadow_observations(id),
+               ticker            TEXT NOT NULL,
+               purchase_date     TEXT NOT NULL,
+               purchase_price    REAL NOT NULL,
+               stop_pct          REAL NOT NULL,
+               status            TEXT NOT NULL DEFAULT 'open'
+                                 CHECK (status IN ('open', 'ended')),
+               price_problem     TEXT,
+               last_attempted_at TEXT
+           )"""
+    )
+    conn.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_open_paper_pair_per_ticker
+               ON paper_pairs(ticker) WHERE status = 'open'"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS paper_prices (
+               pair_id          INTEGER NOT NULL REFERENCES paper_pairs(id),
+               session_date     TEXT NOT NULL,
+               open             REAL,
+               close            REAL,
+               dividend         REAL NOT NULL DEFAULT 0,
+               split_multiplier REAL NOT NULL,
+               saved_at         TEXT NOT NULL,
+               PRIMARY KEY (pair_id, session_date)
+           )"""
+    )
+    conn.commit()
+
+
 def get_connection(db_path: str) -> sqlite3.Connection:
     """Open a SQLite connection to db_path with WAL mode and Row factory enabled.
 
@@ -570,6 +609,7 @@ def initialize_db(db_path: str) -> None:
     _create_active_recommendation_index(conn)
     _backfill_intended_session_dates(conn)
     _create_shadow_tables(conn)
+    _create_paper_tables(conn)
     # After the column is guaranteed to exist -- inside the schema block above
     # this would raise "no such column" on any pre-existing database.
     conn.execute(

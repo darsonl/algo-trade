@@ -1704,3 +1704,68 @@ def record_shadow_outcome(db_path: str, observation_id: int, horizon: str,
              benchmark.return_pct if benchmark else None,
              mark.adjusted_entry_price, mark.split_factor, mark.dividend_factor),
         )
+
+
+# ── Paper comparison ─────────────────────────────────────────────────────────
+# Each takes a connection, so one pair's changes can share a transaction.
+
+def get_stock_posts(conn, since: str) -> list:
+    """Every stock recommendation posted from `since`, in date order."""
+    return conn.execute(
+        """SELECT id, ticker, session_date, reference_price
+             FROM shadow_observations
+            WHERE scan_kind = 'stock' AND outcome = 'recommended'
+              AND session_date >= ?
+            ORDER BY session_date, id""", (since,)).fetchall()
+
+
+def start_paper_pair(conn, observation_id: int, ticker: str, purchase_date: str,
+                     purchase_price: float, stop_pct: float) -> bool:
+    """False, and no change, if the post was used or the stock has an open pair."""
+    return conn.execute(
+        """INSERT OR IGNORE INTO paper_pairs
+               (observation_id, ticker, purchase_date, purchase_price, stop_pct)
+           VALUES (?,?,?,?,?)""",
+        (observation_id, ticker, purchase_date, purchase_price, stop_pct)).rowcount == 1
+
+
+def get_paper_pairs(conn, status: str | None = None) -> list:
+    """Pairs with their last saved session, longest since the last attempt first."""
+    return conn.execute(
+        """SELECT p.*, (SELECT MAX(session_date) FROM paper_prices
+                         WHERE pair_id = p.id) AS last_session
+             FROM paper_pairs p
+            WHERE ? IS NULL OR p.status = ?
+            ORDER BY p.last_attempted_at IS NOT NULL, p.last_attempted_at, p.id""",
+        (status, status)).fetchall()
+
+
+def mark_paper_attempt(conn, pair_id: int, instant: datetime | None = None) -> None:
+    conn.execute("UPDATE paper_pairs SET last_attempted_at = ? WHERE id = ?",
+                 (_utc_text(instant), pair_id))
+
+
+def get_paper_prices(conn, pair_id: int) -> list:
+    return conn.execute(
+        """SELECT session_date, open, close, dividend, split_multiplier
+             FROM paper_prices WHERE pair_id = ? ORDER BY session_date""",
+        (pair_id,)).fetchall()
+
+
+def save_paper_update(conn, pair_id: int, rows, price_problem: str | None,
+                      ended: bool, instant: datetime | None = None) -> None:
+    """Everything one download changes for one pair. A saved price never changes."""
+    conn.executemany(
+        """INSERT OR IGNORE INTO paper_prices
+               (pair_id, session_date, open, close, dividend, split_multiplier, saved_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        [(pair_id, r.session.isoformat(), r.open, r.close, r.dividend,
+          r.split_multiplier, _utc_text(instant)) for r in rows])
+    conn.execute(
+        """UPDATE paper_pairs SET price_problem = ?,
+                  status = CASE WHEN ? THEN 'ended' ELSE status END
+            WHERE id = ?""", (price_problem, ended, pair_id))
+
+
+def _utc_text(instant: datetime | None) -> str:
+    return as_utc(instant).strftime("%Y-%m-%d %H:%M:%S")
