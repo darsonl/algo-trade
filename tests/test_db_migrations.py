@@ -408,3 +408,15 @@ def test_two_processes_can_upgrade_the_same_database_at_once():
         models._add_sell_columns(second)
         second.commit()
     assert _columns("recommendations").count("sell_reason") == 1
+
+
+def test_a_database_without_paper_tables_gains_them(tmp_path):
+    db = str(tmp_path / "old.db")
+    initialize_db(db)
+    with sqlite3.connect(db) as conn:
+        conn.executescript("DROP TABLE paper_prices; DROP TABLE paper_pairs;")
+    initialize_db(db)
+    initialize_db(db)
+    with sqlite3.connect(db) as conn:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+    assert {"paper_pairs", "paper_prices", "idx_open_paper_pair_per_ticker"} <= names

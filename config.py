@@ -1,4 +1,5 @@
 import os
+from datetime import date
 from dataclasses import dataclass, field
 from pathlib import Path
 from dotenv import load_dotenv
@@ -144,6 +145,9 @@ class Config:
     # Sell alerts for falling stocks. A percentage: 20.0, not 0.20.
     stop_alerts_enabled: bool = _env_bool("STOP_ALERTS_ENABLED", "false")
     trailing_stop_pct: float = _env_float("TRAILING_STOP_PCT", "20.0")
+    # Follow stock posts from this date (YYYY-MM-DD) on paper, with and without
+    # the stop. Empty = off. See specs/2026-12-28-paper-comparison-design.md.
+    paper_start_date: str = _env_str("PAPER_START_DATE", "")
     # One limit PER TIER, because the free tier meters per MODEL and the models
     # on this chain differ by 25x: gemini-3.1-flash-lite is 500 RPD, while every
     # gemini-*-flash is 20. A single shared limit had to be set to the smaller
@@ -278,12 +282,27 @@ class Config:
                 "TRAILING_STOP_PCT must be above 0 and below 100, "
                 f"got {self.trailing_stop_pct!r}")
 
+    def _validate_paper_start_date(self):
+        # Compared as text with session_date, so only the exact form is safe.
+        # fromisoformat alone also accepts 20270104 and 2027-W01-1.
+        value = self.paper_start_date
+        if not value:
+            return
+        try:
+            exact = date.fromisoformat(value).isoformat() == value
+        except ValueError:
+            exact = False
+        if not exact:
+            raise ValueError(
+                f"PAPER_START_DATE must be empty or a date like 2027-01-04, got {value!r}")
+
     def validate(self):
         """Call this at startup (in main.py) to fail fast if credentials are missing."""
         self._validate_execution_mode()
         self._validate_renamed_thresholds()
         self._validate_analyst_timeout()
         self._validate_trailing_stop()
+        self._validate_paper_start_date()
         if not self.schwab_app_key:
             raise ValueError("SCHWAB_APP_KEY is required in .env")
         if not self.schwab_app_secret:

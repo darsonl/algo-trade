@@ -59,6 +59,12 @@ def _stop_alerts_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _paper_comparison_off(monkeypatch):
+    """The same: with a date in .env, every scan test would download prices."""
+    monkeypatch.setenv("PAPER_START_DATE", "")
+
+
+@pytest.fixture(autouse=True)
 def _keep_the_archive_out_of_the_project(tmp_path_factory, monkeypatch):
     """Ranking tests feed made-up `.info` sheets; none may reach the real archive."""
     monkeypatch.setattr(info_archive, "ARCHIVE_DIR", tmp_path_factory.mktemp("snapshots"))

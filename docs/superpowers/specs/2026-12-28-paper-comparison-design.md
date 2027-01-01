@@ -126,7 +126,7 @@ Prices come from `fetch_daily_prices`, which downloads from the purchase date ea
 
 The **end date** is 365 days after the purchase date. A pair ends when its last session on or before the end date has been saved. Later prices are never saved, although their closes count towards the five that settle a missing one.
 
-If that has not happened 30 days after the end date, the pair ends with what was saved. This is how a stock that was bought out or delisted ends: **at its last saved close, counted in the averages and named beside them.** A pair with no saved close at all is counted and left out of the averages.
+If that has not happened 30 days after the end date, and the pair has been tried since that date, it ends with what was saved. The second condition stops one failed download from ending a pair after the bot has been off for a long time. This is how a stock that was bought out or delisted ends: **at its last saved close, counted in the averages and named beside them.** A pair with no saved close at all is counted and left out of the averages.
 
 An open pair with no new price for 30 days is listed in the report as having no recent prices. This is a label, not a state, and the step keeps trying.
 
@@ -315,7 +315,7 @@ Build in this order, with the tests passing after each step: tables and queries,
 
 *   `unsaved_rows(pair, saved, prices, today)`: pure. Returns the rows to save, or the price problem. Applies the conversion, the split-day rule, the comparison and the five-session rule.
 *   `replay_pair(purchase_price, purchase_date, stop_pct, rows)`: pure. Returns a `Replay` with the sale, both returns and largest falls, and the last close used. For an open pair these are the figures so far. Also used by Part 2.
-*   `run_paper_step(config, instant=None)`: async, with downloads and database work in `asyncio.to_thread`.
+*   `run_paper_step(config, instant=None)`: async, with downloads and database work in `asyncio.to_thread`. Returns the monthly summary when one is due.
 *   `summarise(pairs, posts, today)` and `summary_lines(...)`: one calculation for the script and the alert.
 *   `monthly_summary(config, instant=None)`: the alert text, or `None`.
 

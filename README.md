@@ -22,6 +22,8 @@ Then it does a **sell pass** over everything you already own: if RSI is above th
 
 Optionally, it also watches for **falling** stocks with a **20% trailing stop** (`STOP_ALERTS_ENABLED=true`, off by default). At each stock scan, before looking for buys, it compares every stock you hold with its highest close since you bought it. If the last close is 20% or more below that, it posts a sell alert. It never sells without your approval. An unanswered alert is replaced at the next session, and rejecting one silences the stop for that stock until it closes back above the stop price. A summary names every stock that is due, has split, or could not be checked. After a split, correct the position with `scripts/correct_position.py`. ETFs are not covered, and a price can fall well past 20% before you see the alert.
 
+To see whether that stop helps, set `PAPER_START_DATE=2027-01-04` (any date; empty is off). The bot then follows each stock it posts from that date as two imaginary $500 purchases for a year, one that sells at the stop and one that holds. It places no orders. It posts a summary once a month, and `scripts/paper_report.py` prints the full report at any time.
+
 You tap a button. Only then does an order go to Schwab — and only if `DRY_RUN=false`.
 
 ## What you actually see

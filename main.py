@@ -32,7 +32,7 @@ from process_watchdog import handle_overdue, start_watchdog, watchdog_deadline
 from database.models import get_cursor, immediate_transaction, initialize_db
 from risk import kill_switch
 from database import queries
-from research import analyst_rule, outcomes, shadow_log
+from research import analyst_rule, outcomes, paper_pairs, shadow_log
 from screener.universe import get_watchlist, get_top_sp500_by_fundamentals, get_universe, partition_watchlist
 from screener.fundamentals import evaluate_fundamentals, fetch_fundamental_info, fetch_eps_data, finite_number, normalize_dividend_yield, pe_direction, screen_price
 from screener.technicals import passes_technical_filter, evaluate_technicals, fetch_technical_data
@@ -892,6 +892,16 @@ def scan_allowed_now(instant=None) -> bool:
         return True
 
 
+async def run_paper_comparison(bot: TradingBot, config: Config) -> None:
+    """Update the paper pairs, and send the monthly summary when due. Never raises."""
+    try:
+        summary = await paper_pairs.run_paper_step(config)
+        if summary:
+            await bot.send_ops_alert(summary)
+    except Exception:
+        logger.exception("Paper comparison failed; the scan is not affected")
+
+
 async def run_scan(bot: TradingBot, config: Config) -> None:
     """Run the full screening pipeline, one scan at a time.
 
@@ -912,6 +922,8 @@ async def run_scan(bot: TradingBot, config: Config) -> None:
         return
     async with lock:
         await _run_scan_locked(bot, config)
+    # After the lock: the ETF scan is skipped if it finds the lock held.
+    await run_paper_comparison(bot, config)
 
 
 def _rsi_alert_skip_reason(config: Config, pos) -> str | None:
