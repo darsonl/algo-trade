@@ -339,12 +339,12 @@ Build in this order, with the tests passing after each step: tables and queries,
 
 | File | Change |
 |---|---|
-| `research/stop_history.py` (Create) | `choose_purchases(...)` with `compute_rsi` and `evaluate_technicals`, one stock at a time; `replay` through `replay_pair`; `summarise(...)`. No network or database access. |
-| `scripts/stop_history_test.py` (Create) | Gets the list from `get_sp500_tickers`, and changes `.` to `-` in tickers, as Yahoo writes them (`BRK-B`). Downloads in batches of 50 from 2006-09-01 with `auto_adjust=False`, `actions=True` and `group_by="ticker"`. Drops the blank rows a batch contains for dates before a stock was trading. Uses `Adj Close` for the filter only. Prints the bias statement and then the results, and lists stocks whose prices could not be read. These are not saved, so the next run tries them again. `--refresh` downloads everything again. |
+| `research/stop_history.py` (Create) | `choose_purchases(...)` with `compute_rsi` and `evaluate_technicals`, one stock at a time; `replay_stock(...)` through `replay_pair`; `summarise(...)`. No network or database access. |
+| `scripts/stop_history_test.py` (Create) | Gets the list from Wikipedia with `_fetch_sp500_from_wikipedia`, and not `get_sp500_tickers`, which writes the bot's own cache and hides a failed download. Changes `.` to `-` in tickers, as Yahoo writes them (`BRK-B`). Downloads in batches of 50 from 2006-09-01 with `auto_adjust=False`, `actions=True` and `group_by="ticker"`. Drops the blank rows a batch contains for dates before a stock was trading. Uses `Adj Close` for the filter only. Prints the bias statement and then the results, and lists stocks whose prices could not be read. These are not saved, so the next run tries them again. `--refresh` downloads everything again. |
 | `.gitignore` (Modify) | Ignore the saved price file, `stop_history_prices.pkl`, in the project root. |
 | `tests/test_stop_history.py` (Create) | Purchases use only earlier prices; one open pair per stock; a stock not yet trading, and one with fewer than 51 closes, is skipped; a batch with different start dates; the bias statement always appears; an empty list stops the script; a second run does not download; results match a small example worked out by hand. |
 
-**The calendar.** The bot's exchange calendar starts 20 years before today, which is already too late. The script builds its own with `exchange_calendars.get_calendar("XNYS", start="2006-09-01")` and passes the sessions in. `market_time.py` stays as it is, because orders depend on it. A test asks for January 2007 with the clock set in 2028.
+**The calendar.** The bot's exchange calendar starts 20 years before today, which is already too late. The script builds its own with `exchange_calendars.get_calendar("XNYS", start="2006-09-01")` and passes the sessions in. `market_time.py` stays as it is, because orders depend on it. A test asks for January 2007 with the default start that 2028 would give.
 
 Do not change tickers in `screener/universe.py`. That would change the stocks scanned during the analyst test.
 
