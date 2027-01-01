@@ -83,12 +83,14 @@ Requires Python 3.11+.
 
 ```bash
 git clone <repo-url> && cd "algo trade"
-pip install -r requirements.txt
+uv venv --python 3.12 .venv
+uv pip install --python .venv/Scripts/python.exe -r requirements.txt
 cp .env.example .env    # then fill it in
-python main.py
+.venv/Scripts/python.exe scripts/schwab_login.py
+.venv/Scripts/python.exe main.py
 ```
 
-On first run a browser opens for Schwab's OAuth2 flow; the token is cached in `schwab_token.json` and refreshed automatically after that.
+`scripts/schwab_login.py` opens a browser and saves the login in `schwab_token.json`. It lasts 7 days and cannot renew itself, so run the script every week. The bot never logs in; it warns in Discord before the login runs out, and refuses approvals once it has.
 
 You'll need three sets of credentials:
 
@@ -123,7 +125,9 @@ ANALYST_FALLBACK2_PROVIDER=deepseek
 ANALYST_FALLBACK2_API_KEY=sk-...
 ```
 
-`ANALYST_DAILY_LIMIT` (default 18) caps calls per provider per day to stay inside free-tier quotas, and `ANALYST_CALL_DELAY_S` (default 12s) paces them under 5 RPM. Identical headline sets hit a SHA-256 cache and cost nothing.
+`ANALYST_DAILY_LIMIT` (default 450) caps requests to the primary model per day, and `ANALYST_FALLBACK_DAILY_LIMIT` and `ANALYST_FALLBACK2_DAILY_LIMIT` (default 18 each) do the same for the fallbacks. `ANALYST_CALL_DELAY_S` (default 4s) paces calls for a model allowing 15 a minute. Set all four to your models' real quotas. Identical headline sets hit a SHA-256 cache and cost nothing.
+
+The analyst's verdict is shown on every stock post but does not stop one. `ANALYST_STOCK_VETO=true` lets a HOLD or SKIP stop it. ETFs always need a BUY.
 
 ## Discord commands
 
