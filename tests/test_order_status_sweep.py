@@ -248,7 +248,7 @@ async def test_a_replaced_order_follows_the_chain_and_does_not_complete(db_path)
     import main
     rec_id = _approved_rec(db_path)
     payload = {
-        "orderId": "B1", "status": "REPLACED",
+        "orderId": "B1", "status": "REPLACED", "filledQuantity": 0,
         "orderLegCollection": [
             {"instruction": "BUY",
              "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}, "quantity": 10},
@@ -263,7 +263,8 @@ async def test_a_replaced_order_follows_the_chain_and_does_not_complete(db_path)
     }
     _submitted_order(db_path, rec_id)
 
-    with patch.object(main, "fetch_order", return_value=payload):
+    answers = {"B1": payload, "B2": {"orderId": "B2", "status": "WORKING"}}
+    with patch.object(main, "fetch_order", side_effect=lambda cfg, i: answers[i]):
         await main.sweep_terminal_recommendations(_config_db(db_path))
 
     assert get_recommendation(db_path, rec_id)["status"] == "approved"
@@ -318,7 +319,7 @@ async def test_one_failed_read_does_not_abort_the_whole_sweep(db_path):
     def _fetch(config, broker_order_id, **kwargs):
         if broker_order_id == "B_BAD":
             raise RuntimeError("503")
-        return _filled_payload()
+        return {**_filled_payload(), "orderId": broker_order_id}
 
     with patch.object(main, "fetch_order", side_effect=_fetch):
         await main.sweep_terminal_recommendations(_config_db(db_path))

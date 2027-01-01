@@ -4,10 +4,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from config import Config
 from database.models import initialize_db, get_connection
 from database.queries import (
-    create_position,
     get_open_positions,
     set_sell_blocked,
 )
+from tests.ledger_helpers import create_position
 from main import run_scan
 import tempfile
 import os

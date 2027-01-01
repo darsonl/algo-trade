@@ -26,6 +26,7 @@ from main import run_scan
 from risk import kill_switch
 from risk.preflight import BrokerSnapshot
 from schwab_client.quotes import Quote
+from tests.ledger_helpers import close_position, create_position
 
 NOW = datetime(2026, 8, 17, 15, 0, tzinfo=timezone.utc)       # 11:00 ET Monday
 NEXT_SESSION = NOW + timedelta(days=1)
@@ -162,7 +163,7 @@ async def test_a_failure_while_recording_undoes_the_approval(config, db_path, si
         rec_id = _recommend(db_path, "BUY")
         view = ApproveRejectView(rec_id, "AAPL", 100.0, config)
     else:
-        queries.create_position(db_path, "AAPL", 5, 90.0)
+        create_position(db_path, "AAPL", 5, 90.0)
         rec_id = _recommend(db_path, "SELL")
         view = SellApproveRejectView(rec_id, "AAPL", 5, 100.0, config)
     # Fails AFTER the claim and after the trade row, on the position write.
@@ -181,12 +182,12 @@ async def test_a_failure_while_recording_undoes_the_approval(config, db_path, si
 @pytest.mark.asyncio
 async def test_a_simulated_sale_is_undone_when_its_position_closed_meanwhile(config, db_path):
     """The guards read the book, then the position changes, then we record."""
-    queries.create_position(db_path, "AAPL", 5, 90.0)
+    create_position(db_path, "AAPL", 5, 90.0)
     rec_id = _recommend(db_path, "SELL")
     view = SellApproveRejectView(rec_id, "AAPL", 5, 100.0, config)
     stale = BrokerSnapshot(
         [{"symbol": "AAPL", "quantity": 5.0, "market_value": 500.0, "avg_price": 90.0}], [])
-    queries.close_position(db_path, "AAPL")
+    close_position(db_path, "AAPL")
 
     with patch("discord_bot.bot.guard_snapshot", return_value=stale):
         interaction = await _click(view)
@@ -198,7 +199,7 @@ async def test_a_simulated_sale_is_undone_when_its_position_closed_meanwhile(con
 
 @pytest.mark.asyncio
 async def test_seven_and_a_half_shares_sell_as_seven(config, db_path):
-    queries.create_position(db_path, "AAPL", 7.5, 90.0)
+    create_position(db_path, "AAPL", 7.5, 90.0)
     rec_id = _recommend(db_path, "SELL")
     await _click(SellApproveRejectView(rec_id, "AAPL", 7.5, 100.0, config))
 
@@ -217,7 +218,7 @@ def _sell_tx(db_path, rec_id, shares):
 
 
 def test_selling_more_than_stored_closes_and_says_so(db_path):
-    queries.create_position(db_path, "AAPL", 5, 90.0)
+    create_position(db_path, "AAPL", 5, 90.0)
     message = _sell_tx(db_path, _recommend(db_path, "SELL"), 8)
 
     assert "AAPL" in message
@@ -234,13 +235,13 @@ def test_a_sale_with_no_open_position_has_no_cost_basis(db_path):
 
 
 def test_an_exact_sale_closes_without_a_message(db_path):
-    queries.create_position(db_path, "AAPL", 5, 90.0)
+    create_position(db_path, "AAPL", 5, 90.0)
     assert _sell_tx(db_path, _recommend(db_path, "SELL"), 5) is None
     assert _position(db_path)["status"] == "closed"
 
 
 def test_float_dust_does_not_keep_a_position_open(db_path):
-    queries.create_position(db_path, "AAPL", 0.1 + 0.2, 90.0)
+    create_position(db_path, "AAPL", 0.1 + 0.2, 90.0)
     assert _sell_tx(db_path, _recommend(db_path, "SELL"), 0.3) is None
     assert _position(db_path)["status"] == "closed"
 
@@ -260,9 +261,9 @@ def _buy_tx(db_path, rec_id, shares=5, price=120.0):
 
 
 def test_reopening_a_position_clears_what_the_last_one_left(db_path):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     _set_flags(db_path)
-    queries.close_position(db_path, "AAPL")
+    close_position(db_path, "AAPL")
     _buy_tx(db_path, _recommend(db_path, "BUY"))
 
     p = _position(db_path)
@@ -271,7 +272,7 @@ def test_reopening_a_position_clears_what_the_last_one_left(db_path):
 
 
 def test_adding_shares_keeps_flags_and_dates_and_averages_cost(db_path):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     _set_flags(db_path)
     _buy_tx(db_path, _recommend(db_path, "BUY"))
 
@@ -301,7 +302,7 @@ def _live_view(config, db_path, side):
     if side == "buy":
         rec_id = _recommend(db_path, "BUY")
         return rec_id, ApproveRejectView(rec_id, "AAPL", 100.0, config), BrokerSnapshot([], [])
-    queries.create_position(db_path, "AAPL", 5, 90.0)
+    create_position(db_path, "AAPL", 5, 90.0)
     rec_id = _recommend(db_path, "SELL")
     return rec_id, SellApproveRejectView(rec_id, "AAPL", 5, 100.0, config), HELD
 
@@ -352,7 +353,7 @@ async def test_a_refusal_and_its_reopening_are_saved_together(config, db_path, s
 # --- replace_sell_alert ---
 
 def test_a_new_alert_replaces_an_unanswered_one(db_path):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     old = _alert(db_path, "rsi_macd", message_id="111")
     new = _alert(db_path, "stop", instant=NEXT_SESSION)
 
@@ -365,7 +366,7 @@ def test_a_new_alert_replaces_an_unanswered_one(db_path):
 
 @pytest.mark.parametrize("reason,flag", [("stop", "stop_silenced"), ("rsi_macd", "sell_blocked")])
 def test_a_reject_that_lands_first_refuses_the_replacement(db_path, reason, flag):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     old = _alert(db_path, reason)
     assert queries.reject_sell_alert(db_path, old.rec_id, "AAPL", reason, NOW)
     assert _position(db_path)[flag] == 1
@@ -378,7 +379,7 @@ def test_a_reject_that_lands_first_refuses_the_replacement(db_path, reason, flag
 @pytest.mark.parametrize("case", ["no_position", "approved_exists", "pending_buy"])
 def test_each_refusal_changes_nothing(db_path, case):
     if case != "no_position":
-        queries.create_position(db_path, "AAPL", 5, 100.0)
+        create_position(db_path, "AAPL", 5, 100.0)
         rec_id = _recommend(db_path, "BUY" if case == "pending_buy" else "SELL")
         if case == "approved_exists":
             queries.claim_recommendation(db_path, rec_id, "approved")
@@ -396,7 +397,7 @@ def test_an_unknown_reason_is_refused(db_path):
 
 @pytest.mark.asyncio
 async def test_a_click_on_a_replaced_alert_is_refused(config, db_path):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     old = _alert(db_path, price=100.0)
     view = SellApproveRejectView(old.rec_id, "AAPL", 5, 100.0, config, sell_reason="stop")
     _alert(db_path, instant=NOW)
@@ -409,7 +410,7 @@ async def test_a_click_on_a_replaced_alert_is_refused(config, db_path):
 # --- the small reads and writes both sell rules use ---
 
 def test_withdrawing_an_alert_can_be_limited_to_one_reason(db_path):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     alert = _alert(db_path, "rsi_macd", message_id="222")
     assert queries.withdraw_sell_alert(db_path, "AAPL", "stop") is None
     assert _rec(db_path, alert.rec_id)["status"] == "pending"
@@ -428,7 +429,7 @@ def test_withdrawing_never_touches_a_buy_or_an_approved_sale(db_path):
 
 
 def test_posted_this_session_ignores_failed_posts_other_reasons_and_other_sessions(db_path):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
 
     def posted(reason="stop", instant=NOW):
         return queries.sell_alert_posted_this_session(db_path, "AAPL", reason, instant)
@@ -466,7 +467,7 @@ def test_active_recommendation_blocking_order_and_unsilencing(db_path):
         queries.mark_order_submit_failed(conn, order_id, "refused")
     assert not queries.has_blocking_order(db_path, "AAPL")
 
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     _set_flags(db_path)
     held = queries.get_open_positions(db_path)[0]
     queries.end_stop_alert(db_path, "AAPL", judged=held, end_silence=True)
@@ -478,7 +479,7 @@ def test_active_recommendation_blocking_order_and_unsilencing(db_path):
 
 @pytest.mark.asyncio
 async def test_an_unauthorized_reject_changes_nothing(config, db_path):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     rec_id = _alert(db_path).rec_id
     view = SellApproveRejectView(rec_id, "AAPL", 5, 79.0, config, sell_reason="stop")
     interaction = await _click(view, "reject", interaction=_interaction(user_id=999))
@@ -495,7 +496,7 @@ async def test_an_unauthorized_reject_changes_nothing(config, db_path):
     ("stop", (1, 0), "stop"), ("rsi_macd", (0, 1), "RSI"), (None, (0, 1), "RSI"),
 ])
 async def test_reject_silences_only_the_rule_that_posted(config, db_path, reason, flags, until):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     rec_id = _recommend(db_path, "SELL", sell_reason=reason)
     view = build_view_for_recommendation(queries.get_recommendation(db_path, rec_id), config)
     interaction = await _click(view, "reject")
@@ -508,7 +509,7 @@ async def test_reject_silences_only_the_rule_that_posted(config, db_path, reason
 
 
 def test_the_rejection_and_the_silence_are_saved_together(db_path):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     rec_id = _alert(db_path).rec_id
     with get_cursor(db_path) as conn:
         conn.execute("""CREATE TRIGGER boom BEFORE UPDATE ON positions
@@ -519,7 +520,7 @@ def test_the_rejection_and_the_silence_are_saved_together(db_path):
 
 
 def test_a_lost_reject_silences_nothing(db_path):
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     rec_id = _alert(db_path).rec_id
     queries.claim_recommendation(db_path, rec_id, "approved")
     assert not queries.reject_sell_alert(db_path, rec_id, "AAPL", "stop", NOW)
@@ -592,7 +593,7 @@ def _age_alerts(db_path):
 
 @pytest.mark.asyncio
 async def test_an_unanswered_alert_is_replaced_at_the_next_session(bot, config, db_path):
-    queries.create_position(db_path, "AAPL", 10, 150.0)
+    create_position(db_path, "AAPL", 10, 150.0)
     await _scan(bot, config)
     _age_alerts(db_path)
     await _scan(bot, config)
@@ -605,7 +606,7 @@ async def test_an_unanswered_alert_is_replaced_at_the_next_session(bot, config, 
 
 @pytest.mark.asyncio
 async def test_a_second_scan_in_a_session_asks_the_analyst_nothing(bot, config, db_path):
-    queries.create_position(db_path, "AAPL", 10, 150.0)
+    create_position(db_path, "AAPL", 10, 150.0)
     assert (await _scan(bot, config)).call_count == 1
     assert (await _scan(bot, config)).call_count == 0
     assert bot.send_sell_recommendation.await_count == 1
@@ -613,7 +614,7 @@ async def test_a_second_scan_in_a_session_asks_the_analyst_nothing(bot, config, 
 
 @pytest.mark.asyncio
 async def test_an_alert_that_failed_to_post_is_retried(bot, config, db_path):
-    queries.create_position(db_path, "AAPL", 10, 150.0)
+    create_position(db_path, "AAPL", 10, 150.0)
     bot.send_sell_recommendation.side_effect = [RuntimeError("Discord down"), "m2"]
     await _scan(bot, config)
     assert [r["status"] for r in _rows(db_path, "SELECT * FROM recommendations")] == ["expired"]
@@ -626,7 +627,7 @@ async def test_an_alert_that_failed_to_post_is_retried(bot, config, db_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["half_share", "stop_alert", "open_order"])
 async def test_the_analyst_is_not_asked_when_no_alert_could_follow(bot, config, db_path, case):
-    queries.create_position(db_path, "AAPL", 0.5 if case == "half_share" else 10, 150.0)
+    create_position(db_path, "AAPL", 0.5 if case == "half_share" else 10, 150.0)
     if case == "stop_alert":
         # Dated now, or the scan's own expiry step would retire it first.
         _alert(db_path, "stop", instant=datetime.now(timezone.utc), message_id="s1")
@@ -642,7 +643,7 @@ async def test_the_analyst_is_not_asked_when_no_alert_could_follow(bot, config, 
 
 @pytest.mark.asyncio
 async def test_the_alert_offers_whole_shares(bot, config, db_path):
-    queries.create_position(db_path, "AAPL", 7.5, 150.0)
+    create_position(db_path, "AAPL", 7.5, 150.0)
     await _scan(bot, config)
     kwargs = bot.send_sell_recommendation.await_args.kwargs
     assert (kwargs["shares"], kwargs["sell_reason"]) == (7, "rsi_macd")
@@ -650,10 +651,10 @@ async def test_the_alert_offers_whole_shares(bot, config, db_path):
 
 @pytest.mark.asyncio
 async def test_a_position_sold_while_the_analyst_thought_gets_no_alert(bot, config, db_path):
-    queries.create_position(db_path, "AAPL", 10, 150.0)
+    create_position(db_path, "AAPL", 10, 150.0)
 
     def _sold_meanwhile(*_, **__):
-        queries.close_position(db_path, "AAPL")
+        close_position(db_path, "AAPL")
         return []
 
     verdict = {"signal": "SELL", "reasoning": "x", "provider_used": "gemini"}
@@ -678,7 +679,7 @@ async def test_a_position_sold_while_the_analyst_thought_gets_no_alert(bot, conf
 def test_a_position_changed_since_it_was_judged_gets_no_alert(db_path, column, value):
     """Approving yesterday's alert mid-scan leaves 0.5 of 7.5 shares open: an
     open, unsilenced position with nothing active, and the wrong share count."""
-    queries.create_position(db_path, "AAPL", 7.5, 100.0)
+    create_position(db_path, "AAPL", 7.5, 100.0)
     judged = queries.get_open_positions(db_path)[0]
     with get_cursor(db_path) as conn:
         conn.execute(f"UPDATE positions SET {column} = ?", (value,))
@@ -688,7 +689,7 @@ def test_a_position_changed_since_it_was_judged_gets_no_alert(db_path, column, v
 
 def test_a_second_process_cannot_replace_an_alert_just_posted(db_path):
     """Both scans passed the early check; the write lock decides."""
-    queries.create_position(db_path, "AAPL", 5, 100.0)
+    create_position(db_path, "AAPL", 5, 100.0)
     first = _alert(db_path, message_id="m1")
     assert _alert(db_path).refused == "already_posted"
     assert _rec(db_path, first.rec_id)["status"] == "pending"
@@ -698,7 +699,7 @@ def test_a_second_process_cannot_replace_an_alert_just_posted(db_path):
 @pytest.mark.asyncio
 async def test_an_alert_whose_message_id_was_not_saved_loses_its_buttons(bot, config, db_path):
     """It is posted again next scan, so the first copy must not stay clickable."""
-    queries.create_position(db_path, "AAPL", 10, 150.0)
+    create_position(db_path, "AAPL", 10, 150.0)
     with patch("main.queries.set_discord_message_id", side_effect=sqlite3.OperationalError("locked")):
         await _scan(bot, config)
     bot.retire_sell_message.assert_awaited_once_with("m1")
@@ -709,7 +710,7 @@ async def test_an_alert_whose_message_id_was_not_saved_loses_its_buttons(bot, co
 @pytest.mark.asyncio
 async def test_the_alert_is_dead_before_its_buttons_are_removed(bot, config, db_path):
     """Removing buttons waits on Discord; a click must not succeed meanwhile."""
-    queries.create_position(db_path, "AAPL", 10, 150.0)
+    create_position(db_path, "AAPL", 10, 150.0)
     seen = []
     bot.retire_sell_message.side_effect = lambda _id: seen.append(
         _rows(db_path, "SELECT status FROM recommendations")[0]["status"])
@@ -720,7 +721,7 @@ async def test_the_alert_is_dead_before_its_buttons_are_removed(bot, config, db_
 
 @pytest.mark.asyncio
 async def test_an_approval_that_beat_the_failed_save_stands(bot, config, db_path):
-    queries.create_position(db_path, "AAPL", 10, 150.0)
+    create_position(db_path, "AAPL", 10, 150.0)
 
     def _approved_first(path, rec_id, _message_id):
         queries.claim_recommendation(path, rec_id, "approved")
@@ -735,7 +736,7 @@ async def test_an_approval_that_beat_the_failed_save_stands(bot, config, db_path
 
 @pytest.mark.asyncio
 async def test_an_alert_that_could_not_even_be_expired_is_replaced_next_scan(bot, config, db_path):
-    queries.create_position(db_path, "AAPL", 10, 150.0)
+    create_position(db_path, "AAPL", 10, 150.0)
     locked = sqlite3.OperationalError("locked")
     with patch("main.queries.set_discord_message_id", side_effect=locked), \
          patch("main.queries.claim_recommendation", side_effect=locked):

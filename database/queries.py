@@ -15,6 +15,7 @@ from database.order_accounting import (
 from market_time import (
     as_utc,
     intended_session_date,
+    last_completed_session,
     market_session_bounds_utc,
     market_session_date,
 )
@@ -22,6 +23,9 @@ from schwab_client.order_payload import (
     SWEEP_TERMINAL_BROKER_STATUSES,
     extract_fills,
     extract_replacement,
+    order_terms,
+    same_symbol,
+    untrustworthy_fill,
 )
 
 
@@ -156,19 +160,24 @@ def complete_recommendation(db_path: str, rec_id: int, broker_status: str) -> bo
     waiting to happen. What it buys here is a guard -- a caller sweeping on the
     wrong predicate is refused rather than quietly freeing a live ticker.
     """
+    with get_cursor(db_path) as conn:
+        return complete_recommendation_tx(conn, rec_id, broker_status)
+
+
+def complete_recommendation_tx(conn, rec_id: int, broker_status: str) -> bool:
+    """`complete_recommendation` inside a caller's transaction."""
     if broker_status not in SWEEP_TERMINAL_BROKER_STATUSES:
         raise ValueError(
             f"refusing to complete recommendation {rec_id}: {broker_status!r} is "
             "not a terminal broker status, so the order may still be live"
         )
 
-    with get_cursor(db_path) as conn:
-        cursor = conn.execute(
-            "UPDATE recommendations SET status = 'completed' "
-            "WHERE id = ? AND status = 'approved'",
-            (rec_id,),
-        )
-        return cursor.rowcount == 1
+    cursor = conn.execute(
+        "UPDATE recommendations SET status = 'completed' "
+        "WHERE id = ? AND status = 'approved'",
+        (rec_id,),
+    )
+    return cursor.rowcount == 1
 
 
 def set_discord_message_id(db_path: str, rec_id: int, message_id: str) -> None:
@@ -201,38 +210,20 @@ def _insert_trade_tx(
     return cursor.lastrowid
 
 
-def create_trade(
-    db_path: str,
-    recommendation_id: int,
-    ticker: str,
-    shares: float,
-    price: float,
-    order_id: str | None,
-    side: str = "buy",
-    cost_basis: float | None = None,
-    limit_price: float | None = None,    # NEW — RISK-03
-    order_type: str = "market",          # NEW — RISK-03
-) -> int:
-    """Record an executed trade linked to recommendation_id and return the trade id."""
-    with get_cursor(db_path) as conn:
-        return _insert_trade_tx(
-            conn, recommendation_id=recommendation_id, ticker=ticker, shares=shares,
-            price=price, order_id=order_id, side=side, cost_basis=cost_basis,
-            limit_price=limit_price, order_type=order_type,
-        )
-
-
-def get_trade_stats(db_path: str) -> dict | None:
+def get_trade_stats(db_path: str, live_only: bool = False) -> dict | None:
     """Compute win rate, avg gain %, and avg loss % from closed sell trades with cost_basis set.
 
     Returns dict {total, wins, losses, win_rate, avg_gain_pct, avg_loss_pct}
     or None when no qualifying rows exist (side='sell' AND cost_basis IS NOT NULL).
     Pre-migration rows with cost_basis IS NULL are silently excluded per D-10.
+    `live_only` leaves out simulated trades, which have no order id.
     """
     with get_cursor(db_path) as conn:
         rows = conn.execute(
             """SELECT price, cost_basis FROM trades
-               WHERE side = 'sell' AND cost_basis IS NOT NULL""",
+               WHERE side = 'sell' AND cost_basis IS NOT NULL
+                 AND (NOT ? OR order_id IS NOT NULL)""",
+            (live_only,),
         ).fetchall()
     if not rows:
         return None
@@ -260,11 +251,14 @@ def get_trade_stats(db_path: str) -> dict | None:
     }
 
 
-def get_closed_trades(db_path: str, limit: int = 20) -> list[dict]:
+def get_closed_trades(
+    db_path: str, limit: int = 20, live_only: bool = False
+) -> list[dict]:
     """Return up to `limit` closed sell-trades newest-first.
 
     Filter per D-05/D-06: WHERE side = 'sell' AND cost_basis IS NOT NULL — no JOIN.
     Pre-migration rows with NULL cost_basis are excluded consistent with get_trade_stats.
+    `live_only` leaves out simulated trades, which have no order id.
 
     Returns a list of plain dicts with keys: ticker, price (exit price), cost_basis (entry price),
     executed_at (ISO timestamp string). Empty list when no qualifying rows exist.
@@ -273,9 +267,10 @@ def get_closed_trades(db_path: str, limit: int = 20) -> list[dict]:
         rows = conn.execute(
             """SELECT ticker, price, cost_basis, executed_at FROM trades
                WHERE side = 'sell' AND cost_basis IS NOT NULL
+                 AND (NOT ? OR order_id IS NOT NULL)
                ORDER BY executed_at DESC
                LIMIT ?""",
-            (limit,),
+            (live_only, limit),
         ).fetchall()
     return [
         {
@@ -434,38 +429,6 @@ def _close_position_tx(conn, ticker: str) -> None:
     )
 
 
-def create_position(
-    db_path: str, ticker: str, shares: float, avg_cost_usd: float,
-    instant: datetime | None = None,
-) -> int:
-    """Insert a new open position for ticker, or re-open a closed one via ON CONFLICT upsert.
-
-    If a row for ticker already exists (from a prior closed position), the conflict clause
-    resets shares, avg_cost_usd, entry_date, and status back to 'open'. Returns the row id.
-
-    entry_date is the US market session date, supplied explicitly rather than
-    left to SQL. It feeds hold_days in the sell prompt, so a half-day skew from
-    host-local bucketing would misreport holding periods.
-    """
-    session = market_session_date(instant).isoformat()
-    with get_cursor(db_path) as conn:
-        return _open_position_tx(
-            conn, ticker=ticker, shares=shares, avg_cost=avg_cost_usd,
-            purchase_date=session,
-        )
-
-
-def update_position(db_path: str, ticker: str, new_shares: float, buy_price: float) -> None:
-    """Add new_shares to the existing open position for ticker using a weighted average cost.
-
-    The weighted average formula is:
-        (existing_shares * existing_avg + new_shares * buy_price) / (existing_shares + new_shares)
-    Only updates rows where status='open'.
-    """
-    with get_cursor(db_path) as conn:
-        _add_shares_tx(conn, ticker, new_shares, buy_price)
-
-
 def get_open_positions(db_path: str) -> list[sqlite3.Row]:
     """Return all rows from positions where status='open', ordered by entry_date ascending."""
     with get_cursor(db_path) as conn:
@@ -482,24 +445,6 @@ def has_open_position(db_path: str, ticker: str) -> bool:
             (ticker,),
         ).fetchone()
     return row is not None
-
-
-def close_position(db_path: str, ticker: str) -> None:
-    """Set status='closed' on the open position for ticker."""
-    with get_cursor(db_path) as conn:
-        _close_position_tx(conn, ticker)
-
-
-def upsert_position(db_path: str, ticker: str, shares: float, price: float) -> None:
-    """Create a new position or add shares to an existing open position.
-
-    Dispatches to create_position when no open position exists for ticker,
-    or update_position (weighted avg cost) when one does.
-    """
-    if has_open_position(db_path, ticker):
-        update_position(db_path, ticker, new_shares=shares, buy_price=price)
-    else:
-        create_position(db_path, ticker, shares=shares, avg_cost_usd=price)
 
 
 def set_sell_blocked(db_path: str, ticker: str) -> None:
@@ -580,6 +525,63 @@ def record_sale_tx(
     if remaining < -SHARE_TOLERANCE:
         return (f"{shares:g} share(s) of {ticker} were sold, but only "
                 f"{position['shares']:g} were stored. The position is now closed.")
+    return None
+
+
+def settle_finished_order(
+    conn, order_id: int, fill_time: datetime | None, instant: datetime | None = None,
+) -> str | None:
+    """Record what a finished order bought or sold, in the caller's transaction.
+
+    Only for fills already stored by `observe_fills`, which means trusted ones.
+    Returns a message when the operator needs to know something, else None. The
+    recommendation is the caller's to complete.
+    """
+    order = get_order(conn, order_id)
+    shares = order["filled_shares"]
+    if shares <= 0:
+        return None
+    ticker, broker_id = order["ticker"], order["broker_order_id"]
+
+    # An order is read once, but one placed by the older code recorded its
+    # trade when Schwab accepted it.
+    if conn.execute("SELECT 1 FROM trades WHERE order_id = ?", (broker_id,)).fetchone():
+        return None
+
+    rec = conn.execute(
+        "SELECT asset_type FROM recommendations WHERE id = ?",
+        (order["recommendation_id"],),
+    ).fetchone()
+    if rec is None:
+        return (
+            f"Order {broker_id} ({order['side']} {shares:g} {ticker}) filled, but it "
+            "belongs to no recommendation, so no trade or position was recorded. "
+            "Check Schwab and use scripts/correct_position.py."
+        )
+
+    price = order["filled_notional"] / shares
+    executed_at = fill_time or as_utc(instant)
+    if order["side"] == "sell":
+        return record_sale_tx(
+            conn, recommendation_id=order["recommendation_id"], ticker=ticker,
+            shares=shares, price=price, order_id=broker_id, executed_at=executed_at,
+        )
+
+    if fill_time is not None:
+        purchase_date = market_session_date(fill_time)
+    else:
+        # A buy can wait for weeks. The entry session alone would let the stop
+        # count highs from before the shares were bought.
+        purchase_date = max(
+            date.fromisoformat(order["intended_session_date"]),
+            last_completed_session(instant),
+        )
+    record_buy_tx(
+        conn, recommendation_id=order["recommendation_id"], ticker=ticker,
+        shares=shares, price=price, asset_type=rec["asset_type"], order_id=broker_id,
+        limit_price=order["limit_price"], executed_at=executed_at,
+        purchase_date=purchase_date,
+    )
     return None
 
 
@@ -1091,6 +1093,35 @@ def _mark(conn, order_id: int, status: str, reason: str) -> None:
     )
 
 
+def record_submission(conn, order_id: int, rec_id: int, outcome) -> None:
+    """Record what sending an order turned out to be.
+
+    Only `submit_failed` reopens the recommendation. An ambiguous outcome
+    leaves it `approved` on purpose: reopening invites a second human approval
+    and a second real order for something that may already exist (spec §3).
+
+    An answer can arrive after the sweep called the order stranded and the
+    operator settled it. Their decision stands, and an alert reports the answer.
+    """
+    order = get_order(conn, order_id)
+    untouched = order["broker_order_id"] is None and order["status"] in (
+        "pending_submit", "submit_unknown")
+    if not untouched:
+        enqueue_ops_alert(conn, (
+            f"A late answer arrived for order #{order_id} ({order['side']} "
+            f"{order['ticker']}), which was already settled as {order['status']!r}: "
+            f"{outcome.status}, Schwab id {outcome.broker_order_id or 'none'}. Nothing "
+            "was changed. Check Schwab for an order the bot is not tracking."
+        ))
+    elif outcome.status == "submitted":
+        attach_broker_order_id(conn, order_id, outcome.broker_order_id)
+    elif outcome.status == "submit_failed":
+        mark_order_submit_failed(conn, order_id, outcome.message)
+        reopen_recommendation_tx(conn, rec_id)
+    else:
+        mark_order_submit_unknown(conn, order_id, outcome.message)
+
+
 def mark_order_submit_unknown(conn, order_id: int, reason: str) -> None:
     """The submission outcome was ambiguous — the order MAY exist at the broker.
 
@@ -1233,6 +1264,7 @@ def resolve_order_manually(
     actor: str,
     evidence: str,
     broker_order_id: str | None = None,
+    payload: dict | None = None,
 ) -> int:
     """Apply an operator's decision about an unresolved order. Returns the event id.
 
@@ -1244,6 +1276,9 @@ def resolve_order_manually(
     stranded by a crash reaches that state through sweep_stale_pending_submits;
     resolving an already-resolved order would let an operator overwrite state the
     broker actually reported.
+
+    `payload` is Schwab's own description of an adopted order. The order may
+    have been edited since we sent it, so its size and price are what counts.
     """
     if resolution not in RESOLUTIONS:
         raise ValueError(f"unknown resolution {resolution!r}; expected one of {RESOLUTIONS}")
@@ -1264,24 +1299,55 @@ def resolve_order_manually(
         )
 
     if resolution == "adopt":
-        if not (broker_order_id or "").strip():
+        broker_order_id = (broker_order_id or "").strip()
+        if not broker_order_id:
             raise ValueError("adopt requires the broker order id to attach")
+        shares, limit_price = order["requested_shares"], order["limit_price"]
+        if payload is not None:
+            shares, limit_price, problem = order_terms(payload)
+            if problem:
+                raise ValueError(f"{broker_order_id} cannot be adopted: {problem}")
         # Deliberately does NOT touch fills_observed: adopting says where the
         # order is, not what it filled, so the full commitment stands until
         # someone actually reads fill data.
-        attach_broker_order_id(conn, order_id, broker_order_id)
+        new_status = "submitted"
+        adopted_id = order_id
+        if order["broker_order_id"] not in (None, broker_order_id):
+            # This row is an order Schwab replaced, and it may have filled in
+            # part. It keeps its own row and full commitment.
+            mark_order_terminal_unobserved(
+                conn, order_id, "cancelled", "replaced; its fills were never read")
+            new_status = "cancelled"
+            adopted_id = create_order(
+                conn, order["recommendation_id"], order["ticker"], order["side"],
+                order["order_type"], shares, order["reference_price"], limit_price)
+            conn.execute("UPDATE orders SET predecessor_order_id = ? WHERE id = ?",
+                         (order_id, adopted_id))
+        else:
+            conn.execute(
+                "UPDATE orders SET requested_shares = ?, limit_price = ? WHERE id = ?",
+                (shares, limit_price, order_id))
+        attach_broker_order_id(conn, adopted_id, broker_order_id)
         # The ambiguity is settled: we know WHICH order is ours, so its own
         # economics govern and the worst-case candidate reservation lapses.
         _clear_reservation_override(conn, order_id)
-        new_status = "submitted"
     elif resolution == "confirmed_absent":
         # The one zero-fill a human can vouch for. submit_failed is the existing
         # "definitively never landed" status, so capital releases through the
         # same rule as a broker refusal rather than a second special case.
-        _mark(conn, order_id, "submit_failed",
+        #
+        # Not for an order that had a Schwab id: that one existed and may have
+        # filled in part, so it stays counted against its day's limit.
+        new_status = "cancelled" if order["broker_order_id"] else "submit_failed"
+        _mark(conn, order_id, new_status,
               f"operator confirmed absent at broker: {evidence}")
         _clear_reservation_override(conn, order_id)
-        new_status = "submit_failed"
+        # Nothing will ever complete it now, and `approved` blocks the stock.
+        conn.execute(
+            "UPDATE recommendations SET status = 'expired' "
+            "WHERE id = ? AND status = 'approved'",
+            (order["recommendation_id"],),
+        )
     else:  # keep_blocked
         new_status = previous_status
 
@@ -1333,8 +1399,9 @@ def adopt_replacement(conn, order_id: int, payload: dict, max_depth: int = 10) -
 
     Returns None when the payload reports no replacement.
 
-    On success the predecessor is closed at its ACTUAL fills and the successor is
-    inserted with its OWN quantity and limit. Carrying the predecessor's numbers
+    On success the predecessor is closed at its ACTUAL fills, or with its full
+    commitment kept if those cannot be trusted, and the successor is inserted
+    with its OWN quantity and limit. Carrying the predecessor's numbers
     forward is the defect this exists to prevent: 5 shares at $100 replaced by 10
     at $150 would keep $500 reserved while $1,500 is actionable.
 
@@ -1358,7 +1425,7 @@ def adopt_replacement(conn, order_id: int, payload: dict, max_depth: int = 10) -
         _unresolved(reason)
         return None
 
-    if replacement.symbol != order["ticker"] or replacement.side != order["side"]:
+    if not same_symbol(replacement.symbol, order["ticker"]) or replacement.side != order["side"]:
         _unresolved(
             f"successor is {replacement.side} {replacement.symbol}, "
             f"predecessor was {order['side']} {order['ticker']}"
@@ -1372,15 +1439,26 @@ def adopt_replacement(conn, order_id: int, payload: dict, max_depth: int = 10) -
     if replacement.successor_id in chain:
         _unresolved(f"successor {replacement.successor_id} already appears in this chain")
         return None
+    held = conn.execute(
+        "SELECT id FROM orders WHERE broker_order_id = ?", (replacement.successor_id,)
+    ).fetchone()
+    if held is not None:
+        _unresolved(f"successor {replacement.successor_id} is already order #{held['id']}")
+        return None
 
     # Predecessor first: its fills really happened and must survive the transition.
-    filled_shares, filled_notional = extract_fills(payload)
-    observe_fills(conn, order_id, filled_shares, filled_notional, "cancelled")
+    unusable = untrustworthy_fill("cancelled", payload)
+    if unusable:
+        mark_order_terminal_unobserved(
+            conn, order_id, "cancelled", f"replaced, fills unusable: {unusable}")
+    else:
+        filled_shares, filled_notional = extract_fills(payload)
+        observe_fills(conn, order_id, filled_shares, filled_notional, "cancelled")
 
     successor_id = create_order(
         conn,
         recommendation_id=order["recommendation_id"],
-        ticker=replacement.symbol,
+        ticker=order["ticker"],
         side=replacement.side,
         order_type="limit" if replacement.limit_price is not None else "market",
         requested_shares=replacement.quantity,

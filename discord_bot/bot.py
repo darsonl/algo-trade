@@ -33,9 +33,11 @@ from schwab_client.orders import (
     SubmissionOutcome,
     classify_submission,
     collect_broker_snapshot,
+    fetch_order,
 )
 from risk.resolution import report_unknown_submissions
 from schwab_client.auth import SchwabLoginRequired
+from schwab_client.order_payload import has_status, names_another_order
 from schwab_client.quotes import QuoteUnavailable, fetch_quote, marketable_sell_limit
 
 logger = logging.getLogger(__name__)
@@ -378,43 +380,40 @@ class ApproveRejectView(discord.ui.View):
                 trading_enabled, now,
             )
 
-            if not decision.allowed:
-                logger.info(
-                    "Buy refused for %s: %s — %s",
-                    self.ticker, decision.reason_code, decision.message,
-                )
-                await interaction.followup.send(
-                    f"**{self.ticker} not bought** ({decision.reason_code}): {decision.message}"
-                )
-                return
-
             # Past the guards means `_reserve` claimed the row, so this click IS
             # the approval — and only the first click ever gets here, because a
-            # second one loses the claim and returns above as `already_handled`.
+            # second one loses the claim and is refused as `already_handled`.
             #
-            # It sits BEFORE the dry-run branch on purpose: that branch returns
-            # without reaching the submission path, so recording further down
-            # would stop measuring latency the day the bot is armed — exactly
-            # when the number starts to matter. `now` is the same instant the
+            # Recorded for a dry run too, so that the measure of latency does
+            # not change the day the bot is armed — exactly when the number
+            # starts to matter. `now` is the same instant the
             # guards evaluated, so the funnel measures against one clock.
-            await asyncio.to_thread(
-                _record_human_action, self.config, self.rec_id, "approved", now
-            )
-
-            if self.config.dry_run:
-                await interaction.followup.send(
-                    f"[DRY RUN] Approved: {decision.shares:g} share(s) of {self.ticker} "
-                    f"at a ${decision.limit_price:.2f} limit — all guards passed, "
-                    "no order sent and nothing reserved."
-                )
-                self.stop()
-                return
-
-            outcome = await self._submit(decision, order_id)
-            if outcome.status == "submitted":
+            if decision.allowed:
                 await asyncio.to_thread(
-                    self._record_position, decision, outcome.broker_order_id
+                    _record_human_action, self.config, self.rec_id, "approved", now
                 )
+                if not self.config.dry_run:
+                    outcome = await self._submit(decision, order_id)
+
+        # Replies wait until the gate is free: a scan waits for it too, and a
+        # slow answer from Discord must not hold one up.
+        if not decision.allowed:
+            logger.info(
+                "Buy refused for %s: %s — %s",
+                self.ticker, decision.reason_code, decision.message,
+            )
+            await interaction.followup.send(
+                f"**{self.ticker} not bought** ({decision.reason_code}): {decision.message}"
+            )
+            return
+        if self.config.dry_run:
+            await interaction.followup.send(
+                f"[DRY RUN] Approved: {decision.shares:g} share(s) of {self.ticker} "
+                f"at a ${decision.limit_price:.2f} limit — all guards passed, "
+                "no order sent and nothing reserved."
+            )
+            self.stop()
+            return
 
         await self._report(interaction, decision, outcome)
         # A refused order reopened the recommendation and told the operator to
@@ -464,40 +463,8 @@ class ApproveRejectView(discord.ui.View):
         return outcome
 
     def _settle(self, order_id: int, outcome) -> None:
-        """Record what the submission turned out to be.
-
-        Only `submit_failed` reopens the recommendation. An ambiguous outcome
-        leaves it `approved` on purpose: reopening invites a second human
-        approval and a second real order for something that may already exist
-        (spec §3). Guard 11 blocks new buys of the ticker meanwhile.
-        """
-        with get_cursor(self.config.db_path) as conn:
-            if outcome.status == "submitted":
-                queries.attach_broker_order_id(conn, order_id, outcome.broker_order_id)
-            elif outcome.status == "submit_failed":
-                queries.mark_order_submit_failed(conn, order_id, outcome.message)
-                queries.reopen_recommendation_tx(conn, self.rec_id)
-            else:
-                queries.mark_order_submit_unknown(conn, order_id, outcome.message)
-
-    def _record_position(self, decision, order_id: str) -> None:
-        """Record a LIVE trade and position. A dry run uses `settle_simulated`.
-
-        The ledger owns the CEILINGS; it does not yet own positions. The sell
-        pass, /positions, /stats and the duplicate-recommendation check all
-        still read the positions table, so removing this would silently strand
-        every one of them. RISK-05 still applies — a GTC limit is recorded here
-        on acknowledgement, not on fill, and `run_reconciliation` reports the
-        drift rather than papering over it.
-        """
-        queries.create_trade(
-            db_path=self.config.db_path, recommendation_id=self.rec_id,
-            ticker=self.ticker, shares=decision.shares, price=self.price,
-            order_id=order_id, limit_price=decision.limit_price, order_type="limit",
-        )
-        queries.upsert_position(
-            self.config.db_path, self.ticker, decision.shares, self.price
-        )
+        with immediate_transaction(self.config.db_path) as conn:
+            queries.record_submission(conn, order_id, self.rec_id, outcome)
 
     async def _report(self, interaction, decision, outcome) -> None:
         elapsed = f" (scan at {self.scan_time})" if self.scan_time else ""
@@ -505,7 +472,8 @@ class ApproveRejectView(discord.ui.View):
             await interaction.followup.send(
                 f"Approved: buying {decision.shares:g} share(s) of {self.ticker} at a "
                 f"${decision.limit_price:.2f} limit, GTC{elapsed}. "
-                f"Order {outcome.broker_order_id}."
+                f"Order {outcome.broker_order_id}. The position appears at the first "
+                "scan after the order fills."
             )
         elif outcome.status == "submit_failed":
             await interaction.followup.send(
@@ -656,28 +624,27 @@ class SellApproveRejectView(discord.ui.View):
                 trading_enabled, now,
             )
 
-            if not decision.allowed:
-                logger.info(
-                    "Sell refused for %s: %s — %s",
-                    self.ticker, decision.reason_code, decision.message,
-                )
-                await interaction.followup.send(
-                    f"**{self.ticker} not sold** ({decision.reason_code}): {decision.message}"
-                )
-                return
+            if decision.allowed and not self.config.dry_run:
+                outcome = await self._submit(decision, order_id, quote)
 
-            if self.config.dry_run:
-                await interaction.followup.send(
-                    f"[DRY RUN] Approved: selling {self.shares} share(s) of "
-                    f"{self.ticker} at ${self.current_price:.2f} — all guards passed, "
-                    "no order sent."
-                )
-                self.stop()
-                return
-
-            outcome = await self._submit(decision, order_id, quote)
-            if outcome.status == "submitted":
-                await asyncio.to_thread(self._settle_position, outcome.broker_order_id)
+        # After the gate, as in ApproveRejectView.approve.
+        if not decision.allowed:
+            logger.info(
+                "Sell refused for %s: %s — %s",
+                self.ticker, decision.reason_code, decision.message,
+            )
+            await interaction.followup.send(
+                f"**{self.ticker} not sold** ({decision.reason_code}): {decision.message}"
+            )
+            return
+        if self.config.dry_run:
+            await interaction.followup.send(
+                f"[DRY RUN] Approved: selling {self.shares} share(s) of "
+                f"{self.ticker} at ${self.current_price:.2f} — all guards passed, "
+                "no order sent."
+            )
+            self.stop()
+            return
 
         await self._report(interaction, outcome)
         if outcome.status != "submit_failed":  # see ApproveRejectView.approve
@@ -720,41 +687,16 @@ class SellApproveRejectView(discord.ui.View):
         await asyncio.to_thread(self._settle, order_id, outcome)
         return outcome
 
-    def _settle(self, order_id, outcome) -> None:
-        with get_cursor(self.config.db_path) as conn:
-            if outcome.status == "submitted":
-                queries.attach_broker_order_id(conn, order_id, outcome.broker_order_id)
-            elif outcome.status == "submit_failed":
-                queries.mark_order_submit_failed(conn, order_id, outcome.message)
-                queries.reopen_recommendation_tx(conn, self.rec_id)
-            else:
-                queries.mark_order_submit_unknown(conn, order_id, outcome.message)
-
-    def _settle_position(self, order_id: str) -> None:
-        """Record the closing trade and close the position, for a LIVE sell.
-
-        Only ever called for a SUBMITTED sell. An ambiguous
-        outcome must leave the position open: we do not know that it sold, and
-        closing it would hide a holding the account may still have.
-        """
-        cost_basis = None
-        for pos in queries.get_open_positions(self.config.db_path):
-            if pos["ticker"] == self.ticker:
-                cost_basis = pos["avg_cost_usd"]
-                break
-
-        queries.create_trade(
-            db_path=self.config.db_path, recommendation_id=self.rec_id,
-            ticker=self.ticker, shares=self.shares, price=self.current_price,
-            order_id=order_id, side="sell", cost_basis=cost_basis,
-        )
-        queries.close_position(self.config.db_path, self.ticker)
+    def _settle(self, order_id: int, outcome) -> None:
+        with immediate_transaction(self.config.db_path) as conn:
+            queries.record_submission(conn, order_id, self.rec_id, outcome)
 
     async def _report(self, interaction, outcome) -> None:
         if outcome.status == "submitted":
             await interaction.followup.send(
                 f"Approved: selling {self.shares} share(s) of {self.ticker} at "
-                f"${self.current_price:.2f}. Order {outcome.broker_order_id}."
+                f"${self.current_price:.2f}. Order {outcome.broker_order_id}. The "
+                "position closes at the first scan after the sale is confirmed."
             )
         elif outcome.status == "submit_failed":
             await interaction.followup.send(f"**{self.ticker} not sold.** {outcome.message}")
@@ -987,7 +929,9 @@ class TradingBot(discord.Client):
     async def _stats_command(self, interaction: discord.Interaction):
         """Handle /stats slash command: show win rate and P&L stats for closed trades."""
         from database.queries import get_trade_stats
-        stats = await asyncio.to_thread(get_trade_stats, self.config.db_path)
+        stats = await asyncio.to_thread(
+            get_trade_stats, self.config.db_path, live_only=not self.config.dry_run
+        )
         if stats is None:
             await interaction.response.send_message(
                 "No closed trades yet — nothing to analyze."
@@ -999,7 +943,9 @@ class TradingBot(discord.Client):
     async def _history_command(self, interaction: discord.Interaction):
         """Handle /history slash command: show last 20 closed trades as a code-block table."""
         from database.queries import get_closed_trades
-        trades = await asyncio.to_thread(get_closed_trades, self.config.db_path)
+        trades = await asyncio.to_thread(
+            get_closed_trades, self.config.db_path, live_only=not self.config.dry_run
+        )
         if not trades:
             await interaction.response.send_message("No closed trades yet.")
             return
@@ -1260,29 +1206,70 @@ class TradingBot(discord.Client):
 
         actor = f"discord:{interaction.user.id}"
 
-        def _write():
+        broker_order_id = (broker_order_id or "").strip() or None
+
+        def _write(payload):
             with immediate_transaction(self.config.db_path) as conn:
                 return queries.resolve_order_manually(
                     conn, order_id, resolution, actor=actor, evidence=evidence,
-                    broker_order_id=broker_order_id,
+                    broker_order_id=broker_order_id, payload=payload,
                 )
 
+        # Asking Schwab, or waiting for an approval, can outlast Discord's
+        # 3-second reply window.
+        await interaction.response.defer()
+        reply = interaction.followup.send
+
         try:
-            await asyncio.to_thread(_write)
+            payload = None
+            if resolution == "adopt" and broker_order_id:
+                payload = await asyncio.to_thread(
+                    self._read_order_to_adopt, order_id, broker_order_id)
+            # Not during an approval, which has already read the broker's book
+            # and still counts on finding this order among the local ones.
+            async with approval_gate():
+                await asyncio.to_thread(_write, payload)
         except ValueError as exc:
-            await interaction.response.send_message(f"Refused: {exc}", ephemeral=True)
+            await reply(f"Refused: {exc}", ephemeral=True)
             return
         except Exception as exc:
             logger.exception("/resolve write failed for order %s", order_id)
-            await interaction.response.send_message(
+            await reply(
                 f"Could not resolve order {order_id}: {exc}", ephemeral=True
             )
             return
 
-        await interaction.response.send_message(
+        await reply(
             f"Order #{order_id} resolved `{resolution}` by <@{interaction.user.id}>.\n"
             f"Evidence: {evidence}"
         )
+
+    def _read_order_to_adopt(self, order_id: int, broker_order_id: str) -> dict:
+        """Schwab's description of an order someone wants to adopt.
+
+        Raises ValueError unless Schwab confirms it is this stock and side. Its
+        fills will change the position, and an id Schwab does not know would
+        leave the stock blocked with no way back to `/resolve`.
+        """
+        with get_cursor(self.config.db_path) as conn:
+            order = queries.get_order(conn, order_id)
+        if order is None:
+            raise ValueError(f"no order with id {order_id}")
+        try:
+            payload = fetch_order(self.config, broker_order_id)
+        except Exception as exc:
+            # Not the message: an HTTP error quotes the URL, with the account in it.
+            raise ValueError(
+                f"Schwab order {broker_order_id} could not be read "
+                f"({type(exc).__name__}). Check the id and the Schwab login."
+            ) from None
+        wrong = names_another_order(
+            payload, order["ticker"], order["side"], broker_order_id, strict=True)
+        if wrong:
+            raise ValueError(f"{broker_order_id} is not this order: {wrong}")
+        if not has_status(payload):
+            raise ValueError(f"Schwab gives no status for {broker_order_id}")
+        return payload
 
     async def _deliver_ops_alert(self, alert_id: int, message: str) -> bool:
         """Attempt delivery of one already-persisted alert. True if it landed.
@@ -1292,7 +1279,10 @@ class TradingBot(discord.Client):
         """
         try:
             channel = await self._resolve_channel()
-            await channel.send(f"[OPS ALERT] {message}")
+            # In parts: Discord refuses an oversized message every time, and
+            # the drain stops at the first alert it cannot send.
+            for part in _chunk_message(message):
+                await channel.send(f"[OPS ALERT] {part}")
         except Exception as exc:
             logger.error("Failed to send ops alert: %s", exc)
             await asyncio.to_thread(

@@ -6,7 +6,6 @@ from database.models import initialize_db, get_connection
 from database.queries import (
     create_recommendation,
     get_recommendation,
-    create_position,
     get_open_positions,
 )
 from discord_bot.bot import SellApproveRejectView
@@ -16,6 +15,7 @@ import os
 from datetime import datetime, timezone
 
 from schwab_client.quotes import Quote
+from tests.ledger_helpers import create_position
 
 
 @pytest.fixture
